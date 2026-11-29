@@ -5,6 +5,21 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.82] - 2026-11-30
+
+### Added
+
+- **VS Code extension ecosystem compatibility (`1.105.0` host API surface).**
+  - Soft-compatibility for `engines.vscode` mismatches (warns instead of hard-blocking; only unsupported proposed APIs hard-block), missing `vscode.*` API warning proxy reporting, and Open VSX compatible-version fallback on install.
+  - Declarative `contributes.languages`, `contributes.grammars` (TextMate tokenization via `vscode-textmate` + bundled `vscode-oniguruma` WASM with Monaco theme scope mapping), and `contributes.iconThemes` (persisted file icon theme picker + reactive explorer icons).
+  - Custom editors (`contributes.customEditors` + `registerCustomEditorProvider`) rendered inside `FileViewer` with binary-file tab opening, absolute path resolution, and webview disposal on unmount/close.
+  - Broadened `vscode.*` APIs: `TypeDefinition`, `Implementation`, `Rename`, `FoldingRange`, `CodeLens`, `DocumentLink`, `DocumentRangeFormatting`, `DocumentSemanticTokens`, `InlayHints`, `ColorProvider`, `OnTypeFormatting`, `WorkspaceSymbol`, `setLanguageConfiguration`, `getLanguages` / `setTextDocumentLanguage`, `registerTextDocumentContentProvider`, `registerFileSystemProvider`, `workspace.applyEdit` (open models + disk fallback), file lifecycle events (`onDidSave/WillSave/Create/Delete/Rename`), `TextEditor.edit` / `insertSnippet` / `setDecorations` / `revealRange`, `window.tabGroups`, `registerWebviewViewProvider`, `showOpenDialog` / `showSaveDialog`, and OS keychain-backed `ExtensionContext.secrets` (`ext_secret_get`/`set`/`delete` via DPAPI / Keychain / Secret Service).
+
+### Fixed
+
+- **Extension host `window` namespace getters were frozen at load time.** Switched `windowNs` construction from object spread to `Object.defineProperties`, keeping `activeTextEditor`, `visibleTextEditors`, `terminals`, and `activeTerminal` live.
+- **Tauri CSP allows WebAssembly instantiation (`'wasm-unsafe-eval'`).** Enables packaged builds to load `onig.wasm` for TextMate syntax highlighting without CSP errors.
+
 ## [1.0.81] - 2026-11-28
 
 ### Fixed
