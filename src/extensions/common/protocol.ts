@@ -58,6 +58,13 @@ export interface MainThreadDocumentsShape {
 export interface MainThreadEditorsShape {
   $applyWorkspaceEdit(edit: dto.WorkspaceEditDto): Promise<boolean>;
   $revealRange(uri: dto.UriComponents, range: dto.IRange): void;
+  $registerDecorationType(key: string, options: Record<string, unknown>): void;
+  $removeDecorationType(key: string): void;
+  $setDecorations(
+    uri: dto.UriComponents,
+    key: string,
+    ranges: Array<{ range: dto.IRange; hoverMessage?: string }>,
+  ): void;
 }
 
 export interface MainThreadDiagnosticsShape {
@@ -82,6 +89,23 @@ export interface MainThreadLanguageFeaturesShape {
   $registerCodeLensProvider(handle: number, selector: string[]): void;
   $registerDocumentLinkProvider(handle: number, selector: string[]): void;
   $registerDocumentRangeFormattingProvider(handle: number, selector: string[]): void;
+  $registerDocumentSemanticTokensProvider(
+    handle: number,
+    selector: string[],
+    legend: { tokenTypes: string[]; tokenModifiers: string[] },
+  ): void;
+  $registerInlayHintsProvider(handle: number, selector: string[]): void;
+  $registerColorProvider(handle: number, selector: string[]): void;
+  $registerOnTypeFormattingProvider(
+    handle: number,
+    selector: string[],
+    triggerCharacters: string[],
+  ): void;
+  $setLanguageConfiguration(
+    handle: number,
+    languageId: string,
+    configuration: Record<string, unknown>,
+  ): void;
   $unregister(handle: number): void;
 }
 
@@ -106,6 +130,7 @@ export interface MainThreadWebviewsShape {
   $setHtml(handle: string, html: string): void;
   $postMessage(handle: string, message: unknown): Promise<boolean>;
   $dispose(handle: string): void;
+  $registerWebviewViewProvider(viewId: string): void;
 }
 
 export interface MainThreadTerminalShape {
@@ -168,13 +193,21 @@ export interface ExtHostLanguageFeaturesShape {
   $provideCodeLenses(handle: number, uri: dto.UriComponents): Promise<Array<{ range: dto.IRange; command?: dto.CommandDto }> | undefined>;
   $provideDocumentLinks(handle: number, uri: dto.UriComponents): Promise<Array<{ range: dto.IRange; target?: string; tooltip?: string }> | undefined>;
   $provideDocumentRangeFormattingEdits(handle: number, uri: dto.UriComponents, range: dto.IRange): Promise<dto.TextEditDto[] | undefined>;
+  $provideDocumentSemanticTokens(handle: number, uri: dto.UriComponents): Promise<{ resultId?: string; data: number[] } | undefined>;
+  $provideInlayHints(handle: number, uri: dto.UriComponents, range: dto.IRange): Promise<Array<{ position: dto.IPosition; label: string; kind?: number; tooltip?: string; paddingLeft?: boolean; paddingRight?: boolean }> | undefined>;
+  $provideDocumentColors(handle: number, uri: dto.UriComponents): Promise<Array<{ range: dto.IRange; color: { red: number; green: number; blue: number; alpha: number } }> | undefined>;
+  $provideColorPresentations(handle: number, uri: dto.UriComponents, color: { red: number; green: number; blue: number; alpha: number }, range: dto.IRange): Promise<Array<{ label: string; textEdit?: dto.TextEditDto }> | undefined>;
+  $provideOnTypeFormattingEdits(handle: number, uri: dto.UriComponents, position: dto.IPosition, ch: string): Promise<dto.TextEditDto[] | undefined>;
+  $provideWorkspaceSymbols(query: string): Promise<Array<{ name: string; kind: number; containerName?: string; location: dto.LocationDto }>>;
 }
 
 export interface ExtHostDocumentsShape {
   $acceptModelChanged(event: dto.ModelChangedEventDto): void;
   $acceptModelOpened(model: dto.DocumentModelDto): void;
   $acceptModelClosed(uri: dto.UriComponents): void;
+  $acceptModelSaved(uri: dto.UriComponents): void;
   $acceptActiveEditorChanged(uri: dto.UriComponents | undefined): void;
+  $acceptTabsChanged(tabs: Array<{ uri: dto.UriComponents; label: string; isActive: boolean; isDirty: boolean }>): void;
 }
 
 export interface ExtHostConfigurationShape {
@@ -183,6 +216,9 @@ export interface ExtHostConfigurationShape {
 
 export interface ExtHostWorkspaceShape {
   $acceptWorkspaceFoldersChanged(folders: dto.UriComponents[]): void;
+  $acceptFilesCreated(uris: dto.UriComponents[]): void;
+  $acceptFilesDeleted(uris: dto.UriComponents[]): void;
+  $acceptFilesRenamed(files: Array<{ oldUri: dto.UriComponents; newUri: dto.UriComponents }>): void;
 }
 
 export interface ExtHostTreeViewsShape {
@@ -198,6 +234,7 @@ export interface ExtHostWebviewsShape {
    * Returns the webview panel handle, or null if no provider is registered.
    */
   $resolveCustomEditor(viewType: string, resource: dto.UriComponents, title: string): Promise<string | null>;
+  $resolveWebviewView(viewId: string, title: string): Promise<string | null>;
 }
 
 export interface ExtHostTaskShape {

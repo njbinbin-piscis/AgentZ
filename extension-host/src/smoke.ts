@@ -3,14 +3,18 @@
 // stubs, loads the sample extension, and exercises commands + language features.
 // Run with: npm run smoke
 
+import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { ITransport, RpcMessage, RPCProtocol } from "./common/rpcProtocol";
 import {
   ExtHostContext,
   MainContext,
   MainThreadCommandsShape,
+  MainThreadEditorsShape,
   MainThreadLanguageFeaturesShape,
   MainThreadMessageServiceShape,
+  MainThreadWebviewsShape,
 } from "./common/protocol";
 import { Services } from "./host/services";
 import { ExtHostExtensionService, readExtensionDescription } from "./host/extensionService";
@@ -45,7 +49,17 @@ async function run(): Promise<void> {
   // ── Main (renderer) side stubs ──
   const registered: string[] = [];
   const completionHandles = new Map<number, string[]>();
+  const semanticHandles: number[] = [];
+  const inlayHandles: number[] = [];
+  const colorHandles: number[] = [];
+  const onTypeHandles: number[] = [];
+  const langConfigs: Array<{ languageId: string; configuration: Record<string, unknown> }> = [];
   const messages: string[] = [];
+  const webviewHtmlByHandle = new Map<string, string>();
+  const webviewViews: string[] = [];
+  const appliedEdits: unknown[] = [];
+  const decorationCalls: Array<{ key: string; count: number }> = [];
+  const revealedRanges: unknown[] = [];
 
   const mainCommands: MainThreadCommandsShape = {
     $registerCommand: (id) => registered.push(id),
@@ -69,12 +83,43 @@ async function run(): Promise<void> {
     $registerCodeLensProvider: () => undefined,
     $registerDocumentLinkProvider: () => undefined,
     $registerDocumentRangeFormattingProvider: () => undefined,
+    $registerDocumentSemanticTokensProvider: (handle) => semanticHandles.push(handle),
+    $registerInlayHintsProvider: (handle) => inlayHandles.push(handle),
+    $registerColorProvider: (handle) => colorHandles.push(handle),
+    $registerOnTypeFormattingProvider: (handle) => onTypeHandles.push(handle),
+    $setLanguageConfiguration: (_handle, languageId, configuration) =>
+      langConfigs.push({ languageId, configuration }),
     $unregister: () => undefined,
   };
   const mainMessage: MainThreadMessageServiceShape = {
     $showMessage: async (_sev, message) => {
       messages.push(message);
       return undefined;
+    },
+  };
+  const mainWebviews: MainThreadWebviewsShape = {
+    $createWebviewPanel: () => undefined,
+    $setHtml: (handle, html) => {
+      webviewHtmlByHandle.set(handle, html);
+    },
+    $postMessage: async () => true,
+    $dispose: () => undefined,
+    $registerWebviewViewProvider: (viewId) => {
+      webviewViews.push(viewId);
+    },
+  };
+  const mainEditors: MainThreadEditorsShape = {
+    $applyWorkspaceEdit: async (edit) => {
+      appliedEdits.push(edit);
+      return true;
+    },
+    $revealRange: (_uri, range) => {
+      revealedRanges.push(range);
+    },
+    $registerDecorationType: () => undefined,
+    $removeDecorationType: () => undefined,
+    $setDecorations: (_uri, key, ranges) => {
+      decorationCalls.push({ key, count: ranges.length });
     },
   };
   // Stubs for everything first so incidental calls resolve...
@@ -86,6 +131,8 @@ async function run(): Promise<void> {
   mainRpc.set(MainContext.MainThreadCommands, mainCommands);
   mainRpc.set(MainContext.MainThreadLanguageFeatures, mainLang);
   mainRpc.set(MainContext.MainThreadMessageService, mainMessage);
+  mainRpc.set(MainContext.MainThreadWebviews, mainWebviews);
+  mainRpc.set(MainContext.MainThreadEditors, mainEditors);
 
   // ── Drive the lifecycle from the renderer's proxies ──
   const extHost = mainRpc.getProxy(ExtHostContext.ExtHostExtensionService);
@@ -227,6 +274,171 @@ async function run(): Promise<void> {
   nbCtrl.variableProvider = { provideVariables: async function* () {} };
   assert(nbCtrl.id === "py-repl" && !!nbCtrl.variableProvider, "NotebookController variableProvider");
   nbCtrl.dispose();
+
+  // 12. Real unpacked extension E2E: custom editor + webview view + semantic tokens
+  //     + inlay hints + colors + on-type formatting + workspace symbols + memfs
+  //     + TextEditor edit/decorations/reveal + tabGroups + file lifecycle + secrets
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agentz-e2e-ext-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpRoot, "package.json"),
+      JSON.stringify({
+        name: "e2e-full",
+        publisher: "agentz",
+        version: "1.0.0",
+        main: "./extension.js",
+        engines: { vscode: "^1.105.0" },
+        activationEvents: ["*"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmpRoot, "extension.js"),
+      `const vscode = require("vscode");
+exports.activate = async function(ctx) {
+  const events = { saved: [], created: [], deleted: [], renamed: [], tabs: 0, webviewMsgs: [] };
+  ctx.subscriptions.push(
+    vscode.workspace.onDidSaveTextDocument((d) => events.saved.push(d.uri.path)),
+    vscode.workspace.onDidCreateFiles((e) => events.created.push(e.files.length)),
+    vscode.workspace.onDidDeleteFiles((e) => events.deleted.push(e.files.length)),
+    vscode.workspace.onDidRenameFiles((e) => events.renamed.push(e.files.length)),
+    vscode.window.tabGroups.onDidChangeTabs(() => { events.tabs++; }),
+    vscode.window.registerCustomEditorProvider("e2e.custom", {
+      openCustomDocument(uri) { return { uri, dispose() {} }; },
+      resolveCustomEditor(doc, panel) {
+        panel.webview.html = "<h1>Custom:" + doc.uri.path + "</h1>";
+        panel.webview.onDidReceiveMessage((m) => events.webviewMsgs.push(m));
+      }
+    }),
+    vscode.window.registerWebviewViewProvider("e2e.sidebar", {
+      resolveWebviewView(view) {
+        view.webview.html = "<div>Sidebar Ready</div>";
+      }
+    }),
+    vscode.languages.registerDocumentSemanticTokensProvider(
+      "javascript",
+      { provideDocumentSemanticTokens() { return { data: new Uint32Array([0, 0, 5, 0, 0]) }; } },
+      { tokenTypes: ["keyword"], tokenModifiers: [] }
+    ),
+    vscode.languages.registerInlayHintsProvider("javascript", {
+      provideInlayHints() { return [new vscode.InlayHint(new vscode.Position(0, 5), ": number")]; }
+    }),
+    vscode.languages.registerColorProvider("javascript", {
+      provideDocumentColors() {
+        return [{ range: new vscode.Range(0, 0, 0, 4), color: { red: 1, green: 0, blue: 0, alpha: 1 } }];
+      },
+      provideColorPresentations() { return [{ label: "#ff0000" }]; }
+    }),
+    vscode.languages.registerOnTypeFormattingEditProvider("javascript", {
+      provideOnTypeFormattingEdits() { return [vscode.TextEdit.insert(new vscode.Position(0, 0), "  ")]; }
+    }, ";"),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      provideWorkspaceSymbols(q) {
+        return [{ name: "Sym_" + q, kind: 12, location: new vscode.Location(vscode.Uri.file("/tmp/test.js"), new vscode.Range(0, 0, 0, 1)) }];
+      }
+    }),
+    vscode.languages.setLanguageConfiguration("javascript", { comments: { lineComment: "//" }, wordPattern: /[a-z]+/ }),
+    vscode.workspace.registerFileSystemProvider("memfs", {
+      _files: new Map([["/hello.txt", new TextEncoder().encode("virtual-body")]]),
+      stat(u) { return { type: 1, ctime: 0, mtime: 0, size: (this._files.get(u.path) || []).length }; },
+      readDirectory() { return [["hello.txt", 1]]; },
+      readFile(u) { return this._files.get(u.path) || new Uint8Array(); },
+      writeFile(u, c) { this._files.set(u.path, c); },
+    }),
+    vscode.commands.registerCommand("e2e.runChecks", async () => {
+      await ctx.secrets.store("tok", "s3cr3t");
+      const gotSecret = await ctx.secrets.get("tok");
+      await ctx.secrets.delete("tok");
+      const afterDelete = await ctx.secrets.get("tok");
+      const vdoc = await vscode.workspace.openTextDocument(vscode.Uri.parse("memfs:/hello.txt"));
+      const deco = vscode.window.createTextEditorDecorationType({ backgroundColor: "yellow" });
+      const ed = vscode.window.activeTextEditor;
+      if (ed) {
+        await ed.edit((eb) => eb.insert(new vscode.Position(0, 0), "// hi\\n"));
+        ed.setDecorations(deco, [new vscode.Range(0, 0, 0, 5)]);
+        ed.revealRange(new vscode.Range(0, 0, 0, 5));
+      }
+      deco.dispose();
+      return {
+        gotSecret,
+        afterDelete,
+        virtualText: vdoc && vdoc.getText(),
+        tabsCount: vscode.window.tabGroups.activeTabGroup.tabs.length,
+        activeTabLabel: vscode.window.tabGroups.activeTabGroup.activeTab && vscode.window.tabGroups.activeTabGroup.activeTab.label,
+        events,
+      };
+    }),
+  );
+};`,
+      "utf8",
+    );
+
+    const e2eDesc = readExtensionDescription(tmpRoot);
+    assert(!!e2eDesc, "read unpacked e2e extension description");
+    await extHost.$initialize({
+      workspaceFolders: [],
+      configuration: {},
+      extensions: [desc, e2eDesc!],
+      extensionsDir: tmpRoot,
+    });
+    docExt.$acceptModelOpened({ uri, languageId: "javascript", versionId: 1, lines: ["const x = 1;"], eol: "\n" });
+    docExt.$acceptActiveEditorChanged(uri);
+    docExt.$acceptTabsChanged([{ uri, label: "test.js", isActive: true, isDirty: false }]);
+    docExt.$acceptModelSaved(uri);
+
+    const wsExt = mainRpc.getProxy(ExtHostContext.ExtHostWorkspace);
+    wsExt.$acceptFilesCreated([{ scheme: "file", path: "/tmp/a.ts" }]);
+    wsExt.$acceptFilesDeleted([{ scheme: "file", path: "/tmp/b.ts" }]);
+    wsExt.$acceptFilesRenamed([
+      { oldUri: { scheme: "file", path: "/tmp/c.ts" }, newUri: { scheme: "file", path: "/tmp/d.ts" } },
+    ]);
+
+    const webviewExt = mainRpc.getProxy(ExtHostContext.ExtHostWebviews);
+    const ceHandle = await webviewExt.$resolveCustomEditor("e2e.custom", { scheme: "file", path: "/tmp/doc.bin" }, "doc.bin");
+    assert(!!ceHandle && webviewHtmlByHandle.get(ceHandle!)?.includes("Custom:/tmp/doc.bin"), "CustomEditor resolved HTML");
+    webviewExt.$onMessage(ceHandle!, { ping: 42 });
+
+    assert(webviewViews.includes("e2e.sidebar"), "WebviewViewProvider registered");
+    const wvHandle = await webviewExt.$resolveWebviewView("e2e.sidebar", "Sidebar");
+    assert(!!wvHandle && webviewHtmlByHandle.get(wvHandle!)?.includes("Sidebar Ready"), "WebviewView resolved HTML");
+
+    assert(semanticHandles.length > 0, "SemanticTokens provider registered");
+    const sem = await langExt.$provideDocumentSemanticTokens(semanticHandles[0], uri);
+    assert(!!sem && sem.data.length === 5, "SemanticTokens RPC returns encoded tokens");
+
+    assert(inlayHandles.length > 0, "InlayHints provider registered");
+    const hints = await langExt.$provideInlayHints(inlayHandles[0], uri, { startLine: 0, startCharacter: 0, endLine: 1, endCharacter: 0 });
+    assert(!!hints && hints[0]?.label === ": number", "InlayHints RPC returns hint");
+
+    assert(colorHandles.length > 0, "ColorProvider registered");
+    const colors = await langExt.$provideDocumentColors(colorHandles[0], uri);
+    assert(!!colors && colors[0]?.color.red === 1, "ColorProvider returns document color");
+    const pres = await langExt.$provideColorPresentations(colorHandles[0], uri, colors![0].color, colors![0].range);
+    assert(!!pres && pres[0]?.label === "#ff0000", "ColorProvider returns presentation");
+
+    assert(onTypeHandles.length > 0, "OnTypeFormatting provider registered");
+    const otf = await langExt.$provideOnTypeFormattingEdits(onTypeHandles[0], uri, { line: 0, character: 1 }, ";");
+    assert(!!otf && otf[0]?.text === "  ", "OnTypeFormatting returns edits");
+
+    const wsSyms = await langExt.$provideWorkspaceSymbols("Foo");
+    assert(wsSyms.length === 1 && wsSyms[0].name === "Sym_Foo", "WorkspaceSymbol provider returns symbol");
+
+    assert(langConfigs.some((c) => c.languageId === "javascript"), "setLanguageConfiguration forwarded");
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const e2eRes = (await cmdExt.$executeContributedCommand("e2e.runChecks", [])) as any;
+    assert(e2eRes.gotSecret === "s3cr3t" && e2eRes.afterDelete === undefined, "secrets store/get/delete round-trip");
+    assert(e2eRes.virtualText === "virtual-body", "FileSystemProvider memfs:/ openTextDocument works");
+    assert(e2eRes.tabsCount === 1 && e2eRes.activeTabLabel === "test.js", "window.tabGroups synced");
+    assert(e2eRes.events.saved.length === 1, "onDidSaveTextDocument fired");
+    assert(e2eRes.events.created[0] === 1 && e2eRes.events.deleted[0] === 1 && e2eRes.events.renamed[0] === 1, "file create/delete/rename events fired");
+    assert(e2eRes.events.webviewMsgs[0]?.ping === 42, "custom editor received webview message");
+    assert(appliedEdits.length >= 1, "TextEditor.edit forwarded WorkspaceEdit");
+    assert(decorationCalls.length >= 1 && decorationCalls[0].count === 1, "TextEditor.setDecorations forwarded");
+    assert(revealedRanges.length >= 1, "TextEditor.revealRange forwarded");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 
   console.log("\nSMOKE OK — all assertions passed");
   console.log(`  commands: ${registered.join(", ")}`);

@@ -13,8 +13,11 @@ import { registerMainThreads, type MainThreadContext, type MainThreadHandles } f
 import * as conv from "./typeConverters";
 import { extensionUiStore } from "./extensionUiStore";
 import { compatStore } from "./compatStore";
+import { languageRegistry } from "./languageRegistry";
+import { customEditorRegistry } from "./customEditorRegistry";
 import { composerDbg } from "../utils/composerDebug";
 import { parseRemoteDir, targetForAuthority, type RemoteTarget } from "./remoteTargets";
+import type { InstalledExtension } from "../services/tauri/vsix";
 
 interface InstalledExtensionRaw {
   id: string;
@@ -67,7 +70,28 @@ export class ExtensionService {
   private activeModelKey: string | null = null;
   private remote: RemoteTarget = { kind: "local" };
   private reconnectAttempts = 0;
+  private declarativeHydrated = false;
   projectDir = "";
+
+  /**
+   * Load declarative extension contributions (languages, grammars, icon themes,
+   * custom editors) into renderer registries without requiring the Node
+   * extension host process to be running.
+   */
+  async hydrateDeclarativeExtensions(force = false): Promise<void> {
+    if (this.declarativeHydrated && !force) return;
+    this.declarativeHydrated = true;
+    try {
+      const installed = await invoke<InstalledExtension[]>("vsix_list").catch(
+        () => [] as InstalledExtension[],
+      );
+      languageRegistry.ingest(installed);
+      customEditorRegistry.ingest(installed);
+      await languageRegistry.restorePersistedIconTheme();
+    } catch {
+      /* ignore */
+    }
+  }
 
   setActiveEditorModel(model: monaco.editor.ITextModel | null): void {
     this.activeModelKey = model?.uri.toString() ?? null;
@@ -136,6 +160,13 @@ export class ExtensionService {
       invoke<string>("vsix_extensions_dir").catch(() => ""),
       invoke<InstalledExtensionRaw[]>("vsix_list").catch(() => [] as InstalledExtensionRaw[]),
     ]);
+
+    // Always ingest declarative contributions (languages, grammars, icon themes,
+    // custom editors) on startup, even if all installed extensions are declarative-only.
+    this.declarativeHydrated = true;
+    languageRegistry.ingest(installed as unknown as InstalledExtension[]);
+    customEditorRegistry.ingest(installed as unknown as InstalledExtension[]);
+    void languageRegistry.restorePersistedIconTheme();
 
     let extensions: ExtensionDescriptionDto[] = installed
       .filter((e) => e.enabled)
@@ -542,6 +573,79 @@ export class ExtensionService {
   /** Post a message from a webview iframe back to the owning extension. */
   postWebviewMessage(handle: string, message: unknown): void {
     this.handles?.webviews.postToExtension(handle, message);
+  }
+
+  /** Dispose a webview panel (revokes resource token + notifies extension). */
+  disposeWebview(handle: string): void {
+    this.handles?.webviews.$dispose(handle);
+  }
+
+  /** Resolve a registered WebviewViewProvider by viewId, returning its handle. */
+  async resolveWebviewView(viewId: string, title = ""): Promise<string | null> {
+    if (!this.rpc) return null;
+    try {
+      await this.activateByEvent(`onView:${viewId}`);
+    } catch {
+      /* ignore */
+    }
+    const proxy = this.rpc.getProxy(ExtHostContext.ExtHostWebviews);
+    return proxy.$resolveWebviewView(viewId, title);
+  }
+
+  /** Notify the extension host that a text document was saved. */
+  notifyFileSaved(fullPath: string): void {
+    if (!this.rpc) return;
+    const docs = this.rpc.getProxy(ExtHostContext.ExtHostDocuments);
+    docs.$acceptModelSaved(conv.uriToDto(monaco.Uri.file(fullPath)));
+  }
+
+  /** Notify the extension host that workspace files were created. */
+  notifyFilesCreated(paths: string[]): void {
+    if (!this.rpc || paths.length === 0) return;
+    const ws = this.rpc.getProxy(ExtHostContext.ExtHostWorkspace);
+    ws.$acceptFilesCreated(paths.map((p) => conv.uriToDto(monaco.Uri.file(p))));
+  }
+
+  /** Notify the extension host that workspace files were deleted. */
+  notifyFilesDeleted(paths: string[]): void {
+    if (!this.rpc || paths.length === 0) return;
+    const ws = this.rpc.getProxy(ExtHostContext.ExtHostWorkspace);
+    ws.$acceptFilesDeleted(paths.map((p) => conv.uriToDto(monaco.Uri.file(p))));
+  }
+
+  /** Notify the extension host that workspace files were renamed. */
+  notifyFilesRenamed(files: Array<{ oldPath: string; newPath: string }>): void {
+    if (!this.rpc || files.length === 0) return;
+    const ws = this.rpc.getProxy(ExtHostContext.ExtHostWorkspace);
+    ws.$acceptFilesRenamed(
+      files.map((f) => ({
+        oldUri: conv.uriToDto(monaco.Uri.file(f.oldPath)),
+        newUri: conv.uriToDto(monaco.Uri.file(f.newPath)),
+      })),
+    );
+  }
+
+  /** Sync currently open editor tabs into the extension host (`window.tabGroups`). */
+  syncTabs(
+    tabs: Array<{ fullPath: string; label: string; isActive: boolean; isDirty: boolean }>,
+  ): void {
+    if (!this.rpc) return;
+    const docs = this.rpc.getProxy(ExtHostContext.ExtHostDocuments);
+    docs.$acceptTabsChanged(
+      tabs.map((t) => ({
+        uri: conv.uriToDto(monaco.Uri.file(t.fullPath)),
+        label: t.label,
+        isActive: t.isActive,
+        isDirty: t.isDirty,
+      })),
+    );
+  }
+
+  /** Query registered WorkspaceSymbolProviders across extensions. */
+  async provideWorkspaceSymbols(query: string) {
+    if (!this.rpc) return [];
+    const lang = this.rpc.getProxy(ExtHostContext.ExtHostLanguageFeatures);
+    return lang.$provideWorkspaceSymbols(query);
   }
 
   /** Lazily fetch a tree view node's children from the owning extension. */

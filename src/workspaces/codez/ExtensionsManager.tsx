@@ -63,6 +63,7 @@ export default function ExtensionsManager({ projectDir = null }: ExtensionsManag
   const [hostBusy, setHostBusy] = useState(false);
   const [hostMsg, setHostMsg] = useState<string | null>(null);
   const compat = useSyncExternalStore(compatStore.subscribe, compatStore.getSnapshot);
+  useSyncExternalStore(languageRegistry.subscribe, languageRegistry.getSnapshot);
 
   const refreshInstalled = useCallback(async () => {
     try {
@@ -70,12 +71,9 @@ export default function ExtensionsManager({ projectDir = null }: ExtensionsManag
       setInstalled(list);
       languageRegistry.ingest(list);
       customEditorRegistry.ingest(list);
+      await languageRegistry.restorePersistedIconTheme();
       if (monaco) {
         void languageRegistry.applyToMonaco(monaco).then(() => applyTextMateToMonaco(monaco));
-        const icons = languageRegistry.allIconThemes();
-        if (icons[0] && !languageRegistry.getActiveIconThemeId()) {
-          void languageRegistry.setActiveIconTheme(icons[0].id);
-        }
       }
     } catch (e) {
       console.error("vsix_list failed", e);
@@ -557,6 +555,35 @@ export default function ExtensionsManager({ projectDir = null }: ExtensionsManag
               </>
             );
           })()}
+        </div>
+      )}
+
+      {/* ── File Icon Themes contributed by installed extensions ───────── */}
+      {languageRegistry.allIconThemes().length > 0 && (
+        <div className="agentz-ext-section" style={{ padding: "8px 12px" }}>
+          <div className="agentz-ext-section-title">File Icon Theme</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
+            <button
+              type="button"
+              className={`agentz-ext-theme ${languageRegistry.getActiveIconThemeId() === null ? "active" : ""}`}
+              onClick={() => void languageRegistry.setActiveIconTheme(null)}
+            >
+              Default
+            </button>
+            {languageRegistry.allIconThemes().map((it) => (
+              <button
+                key={it.id}
+                type="button"
+                className={`agentz-ext-theme ${languageRegistry.getActiveIconThemeId() === it.id ? "active" : ""}`}
+                onClick={() => void languageRegistry.setActiveIconTheme(it.id)}
+              >
+                {it.label || it.id}
+                {languageRegistry.getActiveIconThemeId() === it.id && (
+                  <span className="agentz-ext-applied">{tr("extensions.applied")}</span>
+                )}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 

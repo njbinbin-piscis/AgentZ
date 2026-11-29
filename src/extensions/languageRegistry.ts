@@ -38,12 +38,32 @@ export interface IconThemeContribution {
 
 type Listener = () => void;
 
-function asAbs(extensionPath: string, rel?: string): string | undefined {
+function resolveRelativePath(baseDir: string, rel?: string): string | undefined {
   if (!rel) return undefined;
   if (/^[a-zA-Z]:[\\/]/.test(rel) || rel.startsWith("/")) return rel;
-  const base = extensionPath.replace(/[/\\]+$/, "");
-  const sep = base.includes("\\") ? "\\" : "/";
-  return `${base}${sep}${rel.replace(/^[\\/]+/, "").replace(/\//g, sep)}`;
+  const sep = baseDir.includes("\\") ? "\\" : "/";
+  const cleanBase = baseDir.replace(/[/\\]+$/, "");
+  const parts = cleanBase.split(/[/\\]/);
+  for (const seg of rel.split(/[/\\]/)) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 1) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join(sep);
+}
+
+function dirnameOf(filePath: string): string {
+  const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  return idx > 0 ? filePath.slice(0, idx) : filePath;
+}
+
+const ICON_THEME_STORAGE_KEY = "agentz.ext.iconTheme";
+
+function asAbs(extensionPath: string, rel?: string): string | undefined {
+  return resolveRelativePath(extensionPath, rel);
 }
 
 function parseContributes(ext: InstalledExtension): {
@@ -132,13 +152,17 @@ class LanguageRegistry {
   private iconFileExts = new Map<string, string>();
   private iconDefaultFile: string | undefined;
   private activeIconThemeId: string | null = null;
+  private version = 0;
 
   subscribe = (l: Listener): (() => void) => {
     this.listeners.add(l);
     return () => this.listeners.delete(l);
   };
 
+  getSnapshot = (): number => this.version;
+
   private emit(): void {
+    this.version++;
     for (const l of this.listeners) l();
   }
 
@@ -231,6 +255,12 @@ class LanguageRegistry {
     this.iconFileNames.clear();
     this.iconFileExts.clear();
     this.iconDefaultFile = undefined;
+    try {
+      if (themeId) localStorage.setItem(ICON_THEME_STORAGE_KEY, themeId);
+      else localStorage.setItem(ICON_THEME_STORAGE_KEY, "");
+    } catch {
+      /* ignore */
+    }
     if (!themeId) {
       this.emit();
       return;
@@ -249,10 +279,11 @@ class LanguageRegistry {
         fileNames?: Record<string, string>;
       };
       const defs = json.iconDefinitions ?? {};
+      const themeDir = dirnameOf(theme.path);
       const resolveIcon = (defId: string | undefined): string | undefined => {
         if (!defId) return undefined;
         const rel = defs[defId]?.iconPath;
-        return asAbs(theme.extensionPath, rel);
+        return resolveRelativePath(themeDir, rel);
       };
       this.iconDefaultFile = resolveIcon(json.file);
       for (const [ext, defId] of Object.entries(json.fileExtensions ?? {})) {
@@ -267,6 +298,26 @@ class LanguageRegistry {
       // ignore bad theme
     }
     this.emit();
+  }
+
+  async restorePersistedIconTheme(): Promise<void> {
+    let saved: string | null = null;
+    try {
+      saved = localStorage.getItem(ICON_THEME_STORAGE_KEY);
+    } catch {
+      saved = null;
+    }
+    // Empty string means user explicitly chose built-in default icons.
+    if (saved === "") return;
+    if (saved && this.iconThemes.some((t) => t.id === saved)) {
+      if (this.activeIconThemeId !== saved) {
+        await this.setActiveIconTheme(saved);
+      }
+      return;
+    }
+    if (!this.activeIconThemeId && this.iconThemes.length > 0 && saved === null) {
+      await this.setActiveIconTheme(this.iconThemes[0].id);
+    }
   }
 
   getActiveIconThemeId(): string | null {
@@ -286,6 +337,18 @@ class LanguageRegistry {
   }
 }
 
+function toRegExpSafe(v: unknown): RegExp | undefined {
+  if (v instanceof RegExp) return v;
+  if (typeof v === "string" && v.length > 0) {
+    try {
+      return new RegExp(v);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** Convert VS Code language-configuration.json into Monaco's shape (best-effort). */
 export function toMonacoLanguageConfig(conf: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -293,10 +356,53 @@ export function toMonacoLanguageConfig(conf: Record<string, unknown>): Record<st
   if (conf.brackets) out.brackets = conf.brackets;
   if (conf.autoClosingPairs) out.autoClosingPairs = conf.autoClosingPairs;
   if (conf.surroundingPairs) out.surroundingPairs = conf.surroundingPairs;
-  if (conf.wordPattern) out.wordPattern = conf.wordPattern;
-  if (conf.indentationRules) out.indentationRules = conf.indentationRules;
-  if (conf.folding) out.folding = conf.folding;
-  if (conf.onEnterRules) out.onEnterRules = conf.onEnterRules;
+  const wp = toRegExpSafe(conf.wordPattern);
+  if (wp) out.wordPattern = wp;
+  if (conf.indentationRules && typeof conf.indentationRules === "object") {
+    const r = conf.indentationRules as Record<string, unknown>;
+    const inc = toRegExpSafe(r.increaseIndentPattern);
+    const dec = toRegExpSafe(r.decreaseIndentPattern);
+    if (inc && dec) {
+      const rules: Record<string, unknown> = {
+        increaseIndentPattern: inc,
+        decreaseIndentPattern: dec,
+      };
+      const next = toRegExpSafe(r.indentNextLinePattern);
+      const un = toRegExpSafe(r.unIndentedLinePattern);
+      if (next) rules.indentNextLinePattern = next;
+      if (un) rules.unIndentedLinePattern = un;
+      out.indentationRules = rules;
+    }
+  }
+  if (conf.folding && typeof conf.folding === "object") {
+    const f = conf.folding as Record<string, unknown>;
+    const markers = f.markers as Record<string, unknown> | undefined;
+    const start = toRegExpSafe(markers?.start);
+    const end = toRegExpSafe(markers?.end);
+    out.folding = {
+      offSide: f.offSide,
+      ...(start && end ? { markers: { start, end } } : {}),
+    };
+  }
+  if (Array.isArray(conf.onEnterRules)) {
+    const converted = conf.onEnterRules
+      .map((rule) => {
+        if (!rule || typeof rule !== "object") return null;
+        const r = rule as Record<string, unknown>;
+        const beforeText = toRegExpSafe(r.beforeText);
+        if (!beforeText) return null;
+        const afterText = toRegExpSafe(r.afterText);
+        const previousLineText = toRegExpSafe(r.previousLineText);
+        return {
+          beforeText,
+          ...(afterText ? { afterText } : {}),
+          ...(previousLineText ? { previousLineText } : {}),
+          action: r.action,
+        };
+      })
+      .filter(Boolean);
+    if (converted.length > 0) out.onEnterRules = converted;
+  }
   return out;
 }
 

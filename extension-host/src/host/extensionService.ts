@@ -332,18 +332,58 @@ export class ExtHostExtensionService implements ExtHostExtensionServiceShape {
           }
         };
         const emitter = new EventEmitter<{ key: string }>();
+        const extId = description.id;
         return {
-          get: async (key: string) => load()[key],
+          get: async (key: string) => {
+            try {
+              const res = await this.services.commands.executeCommand<{ ok?: boolean; value?: string | null }>(
+                "_agentz.secrets.get",
+                extId,
+                key,
+              );
+              if (res && res.ok) return res.value ?? undefined;
+            } catch {
+              // Fall back to local storage file when headless / outside Tauri
+            }
+            return load()[key];
+          },
           store: async (key: string, value: string) => {
-            const data = load();
-            data[key] = value;
-            save(data);
+            let storedInKeychain = false;
+            try {
+              const res = await this.services.commands.executeCommand<{ ok?: boolean }>(
+                "_agentz.secrets.store",
+                extId,
+                key,
+                value,
+              );
+              storedInKeychain = Boolean(res?.ok);
+            } catch {
+              storedInKeychain = false;
+            }
+            if (!storedInKeychain) {
+              const data = load();
+              data[key] = value;
+              save(data);
+            }
             emitter.fire({ key });
           },
           delete: async (key: string) => {
-            const data = load();
-            delete data[key];
-            save(data);
+            let deletedInKeychain = false;
+            try {
+              const res = await this.services.commands.executeCommand<{ ok?: boolean }>(
+                "_agentz.secrets.delete",
+                extId,
+                key,
+              );
+              deletedInKeychain = Boolean(res?.ok);
+            } catch {
+              deletedInKeychain = false;
+            }
+            if (!deletedInKeychain) {
+              const data = load();
+              delete data[key];
+              save(data);
+            }
             emitter.fire({ key });
           },
           onDidChange: emitter.event,

@@ -23,6 +23,8 @@ import { inlineEdit, aiInlineCompletion, cancelAiInlineCompletion } from "../../
 import { diffLines } from "./lineDiff";
 import { registerPersistedSnippets } from "./extensionStore";
 import { extensionService } from "../../extensions/extensionService";
+import { languageRegistry } from "../../extensions/languageRegistry";
+import { applyTextMateToMonaco } from "../../extensions/textmate";
 import { attachBreakpointGutter } from "../../extensions/debug/breakpoints";
 import "./InlineEdit.css";
 
@@ -42,6 +44,8 @@ const activeCompletionByDocument = new Map<string, string>();
 
 /** Guard so persisted .vsix snippet providers are only registered once. */
 let persistedSnippetsRegistered = false;
+/** Guard so extension languages + TextMate grammars wire to Monaco once globally. */
+let extensionLanguagesWired = false;
 
 interface InlineEditState {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -547,6 +551,24 @@ export default function CodeEditor({ tab, projectDir, onChange, onSave, reveal, 
         } catch {
           // non-fatal
         }
+      }
+
+      // ── Extension languages + TextMate grammars ────────────────────
+      // Hydrate declarative extension contributions (languages, grammars,
+      // icon themes, custom editors) on first editor mount and re-apply
+      // whenever extensions are installed/toggled.
+      if (!extensionLanguagesWired) {
+        extensionLanguagesWired = true;
+        const applyExtLangs = () => {
+          void languageRegistry
+            .applyToMonaco(monaco)
+            .then(() => applyTextMateToMonaco(monaco))
+            .catch(() => {
+              /* non-fatal */
+            });
+        };
+        languageRegistry.subscribe(applyExtLangs);
+        void extensionService.hydrateDeclarativeExtensions().then(applyExtLangs);
       }
 
       // ── AI Tab completion (ghost text) ─────────────────────────────

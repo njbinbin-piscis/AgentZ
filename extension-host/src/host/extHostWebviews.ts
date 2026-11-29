@@ -92,10 +92,29 @@ class WebviewPanel {
   }
 }
 
+type WebviewViewProvider = {
+  resolveWebviewView(
+    webviewView: {
+      readonly viewType: string;
+      readonly webview: Webview;
+      title?: string;
+      description?: string;
+      readonly visible: boolean;
+      readonly onDidDispose: EventEmitter<void>["event"];
+      readonly onDidChangeVisibility: EventEmitter<void>["event"];
+      show(preserveFocus?: boolean): void;
+    },
+    context: { state: unknown },
+    token: { isCancellationRequested: boolean },
+  ): Promise<void> | void;
+};
+
 export class ExtHostWebviews implements ExtHostWebviewsShape {
   private readonly proxy: MainThreadWebviewsShape;
   private readonly panels = new Map<string, WebviewPanel>();
   private readonly customEditors = new Map<string, { provider: CustomEditorProvider; extensionPath: string }>();
+  private readonly viewProviders = new Map<string, { provider: WebviewViewProvider; extensionPath: string }>();
+  private readonly serializers = new Map<string, unknown>();
   private seq = 0;
 
   constructor(rpc: IRPCProtocol) {
@@ -205,7 +224,57 @@ export class ExtHostWebviews implements ExtHostWebviewsShape {
     }
   }
 
-  registerWebviewViewProvider(): Disposable {
-    return new Disposable(() => undefined);
+  registerWebviewViewProvider(
+    viewId: string,
+    provider?: WebviewViewProvider,
+    _options?: unknown,
+    extensionPath = "",
+  ): Disposable {
+    if (!viewId || !provider) return new Disposable(() => undefined);
+    this.viewProviders.set(viewId, { provider, extensionPath });
+    this.proxy.$registerWebviewViewProvider(viewId);
+    return new Disposable(() => {
+      if (this.viewProviders.get(viewId)?.provider === provider) {
+        this.viewProviders.delete(viewId);
+      }
+    });
+  }
+
+  registerWebviewPanelSerializer(viewType: string, serializer: unknown): Disposable {
+    this.serializers.set(viewType, serializer);
+    return new Disposable(() => {
+      if (this.serializers.get(viewType) === serializer) this.serializers.delete(viewType);
+    });
+  }
+
+  async $resolveWebviewView(viewId: string, title: string): Promise<string | null> {
+    const entry = this.viewProviders.get(viewId);
+    if (!entry) return null;
+    const panel = this.createWebviewPanel(
+      viewId,
+      title || viewId,
+      ViewColumn.One,
+      { enableScripts: true },
+      entry.extensionPath,
+    );
+    const visibilityEmitter = new EventEmitter<void>();
+    const webviewView = {
+      viewType: viewId,
+      webview: panel.webview,
+      title: panel.title,
+      description: undefined as string | undefined,
+      visible: true,
+      onDidDispose: panel.onDidDispose,
+      onDidChangeVisibility: visibilityEmitter.event,
+      show: () => panel.reveal(),
+    };
+    const token = { isCancellationRequested: false };
+    try {
+      await entry.provider.resolveWebviewView(webviewView, { state: undefined }, token);
+    } catch (err) {
+      panel.dispose();
+      throw err;
+    }
+    return panel.handle;
   }
 }

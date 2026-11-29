@@ -27,6 +27,7 @@ export default function CustomEditorHost({
 
   useEffect(() => {
     let cancelled = false;
+    let activeHandle: string | null = null;
     setError(null);
     setHandle(null);
     void (async () => {
@@ -36,9 +37,15 @@ export default function CustomEditorHost({
           filePath,
           contribution.displayName,
         );
-        if (!cancelled) {
-          if (!h) setError(`No provider registered for ${contribution.viewType}`);
-          else setHandle(h);
+        if (cancelled) {
+          if (h) extensionService.disposeWebview(h);
+          return;
+        }
+        if (!h) {
+          setError(`No provider registered for ${contribution.viewType}`);
+        } else {
+          activeHandle = h;
+          setHandle(h);
         }
       } catch (e) {
         if (!cancelled) setError(String(e));
@@ -46,6 +53,10 @@ export default function CustomEditorHost({
     })();
     return () => {
       cancelled = true;
+      if (activeHandle) {
+        extensionService.disposeWebview(activeHandle);
+        activeHandle = null;
+      }
     };
   }, [filePath, contribution.viewType, contribution.displayName]);
 

@@ -2,6 +2,7 @@
  * TextMate → Monaco tokens provider using vscode-textmate + vscode-oniguruma.
  * Grammars come from {@link languageRegistry}.
  */
+import onigWasmUrl from "vscode-oniguruma/release/onig.wasm?url";
 import type { GrammarContribution } from "./languageRegistry";
 import { languageRegistry } from "./languageRegistry";
 import { ideApi } from "../services/tauri/ide";
@@ -13,15 +14,62 @@ let textmate: TextMateMod | null = null;
 let oniguruma: OnigurumaMod | null = null;
 let onigReady = false;
 let registry: import("vscode-textmate").Registry | null = null;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const monacoDisposables: { dispose: () => void }[] = [];
+
+/**
+ * Map a stack of TextMate scopes (outermost → innermost) onto a standard Monaco
+ * token name recognized by built-in Monaco themes (`vs`, `vs-dark`, `hc-black`)
+ * as well as VS Code themes imported via `vscodeThemeToMonaco`.
+ */
+export function mapTextMateScopesToMonacoToken(scopes: readonly string[]): string {
+  // Walk innermost → outermost so specific scopes win over enclosing ones.
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const s = scopes[i].toLowerCase();
+    if (s.startsWith("comment.block.documentation") || s.startsWith("comment.documentation")) return "comment.doc";
+    if (s.startsWith("comment")) return "comment";
+    if (s.startsWith("string.regexp")) return "regexp";
+    if (s.startsWith("string.quoted") || s.startsWith("string.template") || s.startsWith("string")) return "string";
+    if (s.startsWith("constant.character.escape")) return "string.escape";
+    if (s.startsWith("constant.numeric.hex")) return "number.hex";
+    if (s.startsWith("constant.numeric.float")) return "number.float";
+    if (s.startsWith("constant.numeric")) return "number";
+    if (s.startsWith("constant.language") || s.startsWith("constant.other")) return "constant";
+    if (s.startsWith("keyword.operator")) return "operator";
+    if (s.startsWith("keyword.control") || s.startsWith("keyword.other") || s.startsWith("keyword")) return "keyword";
+    if (s.startsWith("storage.type") || s.startsWith("storage.modifier") || s.startsWith("storage")) return "keyword";
+    if (
+      s.startsWith("entity.name.type") ||
+      s.startsWith("entity.name.class") ||
+      s.startsWith("entity.name.struct") ||
+      s.startsWith("entity.name.enum") ||
+      s.startsWith("entity.name.interface") ||
+      s.startsWith("entity.other.inherited-class") ||
+      s.startsWith("support.type") ||
+      s.startsWith("support.class")
+    ) {
+      return "type.identifier";
+    }
+    if (s.startsWith("entity.name.tag")) return "tag";
+    if (s.startsWith("entity.other.attribute-name")) return "attribute.name";
+    if (s.startsWith("entity.name.function") || s.startsWith("support.function")) return "identifier";
+    if (s.startsWith("variable.parameter") || s.startsWith("variable.other") || s.startsWith("variable")) return "variable";
+    if (s.startsWith("meta.decorator") || s.startsWith("punctuation.definition.annotation")) return "annotation";
+    if (s.startsWith("markup.heading")) return "keyword";
+    if (s.startsWith("markup.bold")) return "strong";
+    if (s.startsWith("markup.italic")) return "emphasis";
+    if (s.startsWith("markup.inline.raw") || s.startsWith("markup.fenced_code")) return "string";
+    if (s.startsWith("invalid")) return "invalid";
+    if (s.startsWith("punctuation.definition.tag")) return "delimiter";
+    if (s.startsWith("punctuation")) return "delimiter";
+  }
+  return "";
+}
 
 async function ensureOnig(): Promise<void> {
   if (onigReady && textmate && oniguruma) return;
   textmate = await import("vscode-textmate");
   oniguruma = await import("vscode-oniguruma");
-  const wasmUrl = new URL("../../node_modules/vscode-oniguruma/release/onig.wasm", import.meta.url);
-  const wasmRes = await fetch(wasmUrl);
+  const wasmRes = await fetch(onigWasmUrl);
   await oniguruma.loadWASM(await wasmRes.arrayBuffer());
   onigReady = true;
 }
@@ -63,17 +111,20 @@ function buildRegistry(): import("vscode-textmate").Registry {
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function applyTextMateToMonaco(monaco: any): Promise<() => void> {
-  await ensureOnig();
-  registry = buildRegistry();
-  if (!registry || !textmate) return () => undefined;
-
-  for (const d of monacoDisposables) d.dispose();
-  monacoDisposables.length = 0;
-
   const byLang = new Map<string, GrammarContribution>();
   for (const g of languageRegistry.allGrammars()) {
     if (g.language && !byLang.has(g.language)) byLang.set(g.language, g);
   }
+
+  for (const d of monacoDisposables) d.dispose();
+  monacoDisposables.length = 0;
+
+  // Avoid loading onig.wasm when no extension contributes a grammar.
+  if (byLang.size === 0) return () => undefined;
+
+  await ensureOnig();
+  registry = buildRegistry();
+  if (!registry || !textmate) return () => undefined;
 
   for (const [languageId, contrib] of byLang) {
     try {
@@ -87,7 +138,7 @@ export async function applyTextMateToMonaco(monaco: any): Promise<() => void> {
           return {
             tokens: result.tokens.map((t) => ({
               startIndex: t.startIndex,
-              scopes: t.scopes.join(" "),
+              scopes: mapTextMateScopesToMonacoToken(t.scopes),
             })),
             endState: result.ruleStack,
           };

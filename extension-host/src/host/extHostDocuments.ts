@@ -99,17 +99,51 @@ export class TextDocument {
   }
 }
 
+export interface TabSnapshot {
+  readonly label: string;
+  readonly input: { readonly uri: Uri };
+  readonly isActive: boolean;
+  readonly isDirty: boolean;
+  readonly isPinned: boolean;
+  readonly isPreview: boolean;
+}
+
 export class ExtHostDocuments implements ExtHostDocumentsShape {
   private readonly documents = new Map<string, TextDocument>();
   private _activeUri: string | undefined;
+  private _tabs: TabSnapshot[] = [];
 
   readonly onDidOpenEmitter = new EventEmitter<TextDocument>();
   readonly onDidCloseEmitter = new EventEmitter<TextDocument>();
   readonly onDidChangeEmitter = new EventEmitter<{ document: TextDocument; contentChanges: unknown[] }>();
+  readonly onDidSaveEmitter = new EventEmitter<TextDocument>();
+  readonly onWillSaveEmitter = new EventEmitter<{
+    document: TextDocument;
+    reason: number;
+    waitUntil: (thenable: Thenable<unknown>) => void;
+  }>();
   readonly onDidChangeActiveEmitter = new EventEmitter<TextDocument | undefined>();
+  readonly onDidChangeTabsEmitter = new EventEmitter<{
+    opened: readonly TabSnapshot[];
+    closed: readonly TabSnapshot[];
+    changed: readonly TabSnapshot[];
+  }>();
+  readonly onDidChangeTabGroupsEmitter = new EventEmitter<{
+    opened: readonly unknown[];
+    closed: readonly unknown[];
+    changed: readonly unknown[];
+  }>();
 
   all(): TextDocument[] {
     return [...this.documents.values()];
+  }
+
+  getTabs(): readonly TabSnapshot[] {
+    return this._tabs;
+  }
+
+  getActiveTab(): TabSnapshot | undefined {
+    return this._tabs.find((t) => t.isActive);
   }
 
   getDocument(uri: dto.UriComponents): TextDocument | undefined {
@@ -150,9 +184,47 @@ export class ExtHostDocuments implements ExtHostDocumentsShape {
     }
   }
 
+  $acceptModelSaved(uri: dto.UriComponents): void {
+    const key = Uri.from(uri).toString();
+    const doc = this.documents.get(key);
+    if (!doc) return;
+    this.onWillSaveEmitter.fire({
+      document: doc,
+      reason: 1,
+      waitUntil: () => undefined,
+    });
+    this.onDidSaveEmitter.fire(doc);
+  }
+
   $acceptActiveEditorChanged(uri: dto.UriComponents | undefined): void {
     this._activeUri = uri ? Uri.from(uri).toString() : undefined;
     this.onDidChangeActiveEmitter.fire(this.getActiveDocument());
+  }
+
+  $acceptTabsChanged(
+    tabs: Array<{ uri: dto.UriComponents; label: string; isActive: boolean; isDirty: boolean }>,
+  ): void {
+    const prevByKey = new Map(this._tabs.map((t) => [t.input.uri.toString(), t]));
+    const next: TabSnapshot[] = tabs.map((t) => ({
+      label: t.label,
+      input: { uri: Uri.from(t.uri) },
+      isActive: t.isActive,
+      isDirty: t.isDirty,
+      isPinned: false,
+      isPreview: false,
+    }));
+    const nextByKey = new Map(next.map((t) => [t.input.uri.toString(), t]));
+    const opened = next.filter((t) => !prevByKey.has(t.input.uri.toString()));
+    const closed = this._tabs.filter((t) => !nextByKey.has(t.input.uri.toString()));
+    const changed = next.filter((t) => {
+      const prev = prevByKey.get(t.input.uri.toString());
+      return prev && (prev.isActive !== t.isActive || prev.isDirty !== t.isDirty || prev.label !== t.label);
+    });
+    this._tabs = next;
+    if (opened.length || closed.length || changed.length) {
+      this.onDidChangeTabsEmitter.fire({ opened, closed, changed });
+      this.onDidChangeTabGroupsEmitter.fire({ opened: [], closed: [], changed: [] });
+    }
   }
 }
 

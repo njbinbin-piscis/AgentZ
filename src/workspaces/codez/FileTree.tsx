@@ -5,6 +5,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { ideApi } from "../../services/tauri/ide";
 import { confirmDialog } from "../../services/tauri/confirm";
+import { extensionService } from "../../extensions/extensionService";
 import type { FileNode } from "./types";
 import FileIcon from "./FileIcon";
 
@@ -454,10 +455,12 @@ export default function FileTree({
       const sep = "/";
       const rel = creating.parentPath ? `${creating.parentPath}${sep}${name}` : name;
       try {
+        const createdPath = joinProjectPath(projectDir, rel);
         await ideApi.fileAction(
-          joinProjectPath(projectDir, rel),
+          createdPath,
           creating.isDir ? "create_dir" : "create_file",
         );
+        extensionService.notifyFilesCreated([createdPath]);
         setCreating(null);
         onRefresh();
       } catch (e) {
@@ -498,11 +501,10 @@ export default function FileTree({
       const parent = lastSep > 0 ? renaming.path.substring(0, lastSep) : "";
       const newRel = parent ? `${parent}${sep}${newName}` : newName;
       try {
-        await ideApi.fileAction(
-          joinProjectPath(projectDir, renaming.path),
-          "rename",
-          joinProjectPath(projectDir, newRel),
-        );
+        const oldAbs = joinProjectPath(projectDir, renaming.path);
+        const newAbs = joinProjectPath(projectDir, newRel);
+        await ideApi.fileAction(oldAbs, "rename", newAbs);
+        extensionService.notifyFilesRenamed([{ oldPath: oldAbs, newPath: newAbs }]);
         setRenaming(null);
         onRefresh();
       } catch (e) {
@@ -550,14 +552,19 @@ export default function FileTree({
     // the "parent already gone" failure when both are in the selection).
     const ordered = [...selectedNodeInfo].sort((a, b) => b.path.localeCompare(a.path));
     const failures: string[] = [];
+    const deletedPaths: string[] = [];
     for (const item of ordered) {
       const absPath = joinProjectPath(projectDir, item.path);
       try {
         await ideApi.fileAction(absPath, "delete");
+        deletedPaths.push(absPath);
       } catch (e) {
         console.error("FileTree delete failed:", absPath, e);
         failures.push(`${item.path}: ${e}`);
       }
+    }
+    if (deletedPaths.length > 0) {
+      extensionService.notifyFilesDeleted(deletedPaths);
     }
     if (failures.length > 0) {
       window.alert(failures.join("\n"));

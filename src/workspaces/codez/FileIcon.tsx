@@ -1,4 +1,5 @@
 /** SVG file / folder icons for the explorer (separate from filename text). */
+import { useSyncExternalStore } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { languageRegistry } from "../../extensions/languageRegistry";
 
@@ -113,6 +114,7 @@ function ImageSvg() {
 }
 
 export default function FileIcon({ name, isDir, expanded }: FileIconProps) {
+  useSyncExternalStore(languageRegistry.subscribe, languageRegistry.getSnapshot);
   if (isDir) {
     return (
       <span className="file-tree-icon-wrap">

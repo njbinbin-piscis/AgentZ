@@ -37,13 +37,17 @@ function matchPattern(fileName: string, pattern: string): boolean {
 class CustomEditorRegistry {
   private editors: CustomEditorContribution[] = [];
   private listeners = new Set<Listener>();
+  private version = 0;
 
   subscribe = (l: Listener): (() => void) => {
     this.listeners.add(l);
     return () => this.listeners.delete(l);
   };
 
+  getSnapshot = (): number => this.version;
+
   private emit(): void {
+    this.version++;
     for (const l of this.listeners) l();
   }
 

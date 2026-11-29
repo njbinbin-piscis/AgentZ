@@ -10,10 +10,12 @@ import {
   ExtHostWorkspaceShape,
   MainContext,
   MainThreadDiagnosticsShape,
+  MainThreadDocumentsShape,
+  MainThreadEditorsShape,
   MainThreadWorkspaceShape,
 } from "../common/protocol";
 import * as conv from "./converters";
-import { Diagnostic, Disposable, EventEmitter, FileSystemError, FileType, RelativePattern, Uri } from "./types-impl";
+import { Diagnostic, Disposable, EventEmitter, FileSystemError, FileType, RelativePattern, Uri, WorkspaceEdit } from "./types-impl";
 
 function setNestedProperty(target: Record<string, unknown>, dottedKey: string, value: unknown): void {
   const parts = dottedKey.split(".").filter(Boolean);
@@ -219,10 +221,26 @@ export class FileSystemWatcher {
   }
 }
 
+export interface FileSystemProviderLike {
+  stat(uri: Uri): { type: number; ctime: number; mtime: number; size: number } | Thenable<{ type: number; ctime: number; mtime: number; size: number }>;
+  readDirectory(uri: Uri): [string, number][] | Thenable<[string, number][]>;
+  createDirectory?(uri: Uri): void | Thenable<void>;
+  readFile(uri: Uri): Uint8Array | Thenable<Uint8Array>;
+  writeFile?(uri: Uri, content: Uint8Array, options: { create: boolean; overwrite: boolean }): void | Thenable<void>;
+  delete?(uri: Uri, options: { recursive: boolean }): void | Thenable<void>;
+  rename?(oldUri: Uri, newUri: Uri, options: { overwrite: boolean }): void | Thenable<void>;
+  copy?(source: Uri, destination: Uri, options: { overwrite: boolean }): void | Thenable<void>;
+}
+
 export class ExtHostFileSystem {
-  constructor(private readonly proxy: MainThreadWorkspaceShape) {}
+  constructor(
+    private readonly proxy: MainThreadWorkspaceShape,
+    private readonly providers: Map<string, { provider: FileSystemProviderLike; isReadonly?: boolean }>,
+  ) {}
 
   async readFile(uri: Uri): Promise<Uint8Array> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) return await custom.provider.readFile(uri);
     if (uri.scheme === "file" && uri.fsPath) {
       try {
         const buf = await fs.promises.readFile(uri.fsPath);
@@ -236,6 +254,12 @@ export class ExtHostFileSystem {
   }
 
   async writeFile(uri: Uri, content: Uint8Array): Promise<void> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) {
+      if (custom.isReadonly || !custom.provider.writeFile) throw FileSystemError.NoPermissions(uri);
+      await custom.provider.writeFile(uri, content, { create: true, overwrite: true });
+      return;
+    }
     if (uri.scheme === "file" && uri.fsPath) {
       try {
         await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true });
@@ -249,6 +273,8 @@ export class ExtHostFileSystem {
   }
 
   async stat(uri: Uri): Promise<{ type: number; ctime: number; mtime: number; size: number }> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) return await custom.provider.stat(uri);
     if (uri.scheme === "file" && uri.fsPath) {
       try {
         const st = await fs.promises.stat(uri.fsPath);
@@ -280,6 +306,8 @@ export class ExtHostFileSystem {
   }
 
   async readDirectory(uri: Uri): Promise<[string, number][]> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) return await custom.provider.readDirectory(uri);
     if (uri.scheme === "file" && uri.fsPath) {
       try {
         const entries = await fs.promises.readdir(uri.fsPath, { withFileTypes: true });
@@ -295,12 +323,24 @@ export class ExtHostFileSystem {
   }
 
   async createDirectory(uri: Uri): Promise<void> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) {
+      if (custom.isReadonly || !custom.provider.createDirectory) throw FileSystemError.NoPermissions(uri);
+      await custom.provider.createDirectory(uri);
+      return;
+    }
     if (uri.scheme === "file" && uri.fsPath) {
       await fs.promises.mkdir(uri.fsPath, { recursive: true });
     }
   }
 
   async delete(uri: Uri, options?: { recursive?: boolean; useTrash?: boolean }): Promise<void> {
+    const custom = this.providers.get(uri.scheme);
+    if (custom) {
+      if (custom.isReadonly || !custom.provider.delete) throw FileSystemError.NoPermissions(uri);
+      await custom.provider.delete(uri, { recursive: options?.recursive ?? false });
+      return;
+    }
     if (uri.scheme === "file" && uri.fsPath) {
       try {
         await fs.promises.rm(uri.fsPath, { recursive: options?.recursive ?? false, force: true });
@@ -313,6 +353,12 @@ export class ExtHostFileSystem {
   }
 
   async rename(source: Uri, target: Uri, options?: { overwrite?: boolean }): Promise<void> {
+    const custom = this.providers.get(source.scheme);
+    if (custom) {
+      if (custom.isReadonly || !custom.provider.rename) throw FileSystemError.NoPermissions(source);
+      await custom.provider.rename(source, target, { overwrite: options?.overwrite ?? false });
+      return;
+    }
     if (source.scheme === "file" && target.scheme === "file") {
       if (!options?.overwrite && fs.existsSync(target.fsPath)) {
         throw FileSystemError.FileExists(target);
@@ -322,6 +368,17 @@ export class ExtHostFileSystem {
   }
 
   async copy(source: Uri, target: Uri, options?: { overwrite?: boolean }): Promise<void> {
+    const custom = this.providers.get(source.scheme);
+    if (custom) {
+      if (custom.isReadonly) throw FileSystemError.NoPermissions(source);
+      if (custom.provider.copy) {
+        await custom.provider.copy(source, target, { overwrite: options?.overwrite ?? false });
+        return;
+      }
+      const data = await this.readFile(source);
+      await this.writeFile(target, data);
+      return;
+    }
     if (source.scheme === "file" && target.scheme === "file") {
       await fs.promises.cp(source.fsPath, target.fsPath, {
         recursive: true,
@@ -330,25 +387,37 @@ export class ExtHostFileSystem {
     }
   }
 
-  isWritableFileSystem(_scheme: string): boolean {
-    return true;
+  isWritableFileSystem(scheme: string): boolean | undefined {
+    const custom = this.providers.get(scheme);
+    if (custom) return !custom.isReadonly;
+    return scheme === "file" ? true : undefined;
   }
 }
 
 export class ExtHostWorkspace implements ExtHostWorkspaceShape, ExtHostConfigurationShape {
   private readonly proxy: MainThreadWorkspaceShape;
   private readonly diagProxy: MainThreadDiagnosticsShape;
+  readonly editorsProxy: MainThreadEditorsShape;
+  readonly docsProxy: MainThreadDocumentsShape;
   private folders: Uri[] = [];
   private configData: Record<string, unknown> = {};
   private configDefaults: Record<string, unknown> = {};
   private watcherSeq = 0;
+  private readonly fsProviders = new Map<string, { provider: FileSystemProviderLike; isReadonly?: boolean }>();
 
   readonly onDidChangeConfigurationEmitter = new EventEmitter<{ affectsConfiguration: (s: string) => boolean }>();
   readonly onDidChangeWorkspaceFoldersEmitter = new EventEmitter<void>();
+  readonly onDidCreateFilesEmitter = new EventEmitter<{ readonly files: readonly Uri[] }>();
+  readonly onDidDeleteFilesEmitter = new EventEmitter<{ readonly files: readonly Uri[] }>();
+  readonly onDidRenameFilesEmitter = new EventEmitter<{
+    readonly files: readonly { readonly oldUri: Uri; readonly newUri: Uri }[];
+  }>();
 
   constructor(rpc: IRPCProtocol) {
     this.proxy = rpc.getProxy(MainContext.MainThreadWorkspace);
     this.diagProxy = rpc.getProxy(MainContext.MainThreadDiagnostics);
+    this.editorsProxy = rpc.getProxy(MainContext.MainThreadEditors);
+    this.docsProxy = rpc.getProxy(MainContext.MainThreadDocuments);
   }
 
   initialize(folders: dto.UriComponents[], config: Record<string, unknown>): void {
@@ -398,8 +467,14 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, ExtHostConfigura
     return result.map(Uri.from);
   }
 
-  applyEdit(): Promise<boolean> {
-    return Promise.resolve(false);
+  async applyEdit(edit?: WorkspaceEdit): Promise<boolean> {
+    if (!edit) return false;
+    return this.editorsProxy.$applyWorkspaceEdit(conv.fromWorkspaceEdit(edit));
+  }
+
+  async save(uri: Uri): Promise<Uri | undefined> {
+    const ok = await this.docsProxy.$trySaveDocument(uri.toJSON());
+    return ok ? uri : undefined;
   }
 
   createDiagnosticCollection(name?: string): DiagnosticCollection {
@@ -407,7 +482,25 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, ExtHostConfigura
   }
 
   createFileSystem(): ExtHostFileSystem {
-    return new ExtHostFileSystem(this.proxy);
+    return new ExtHostFileSystem(this.proxy, this.fsProviders);
+  }
+
+  registerFileSystemProvider(
+    scheme: string,
+    provider: FileSystemProviderLike,
+    options?: { isCaseSensitive?: boolean; isReadonly?: boolean | { value: string } },
+  ): Disposable {
+    const isReadonly = Boolean(options?.isReadonly);
+    this.fsProviders.set(scheme, { provider, isReadonly });
+    return new Disposable(() => {
+      if (this.fsProviders.get(scheme)?.provider === provider) {
+        this.fsProviders.delete(scheme);
+      }
+    });
+  }
+
+  hasFileSystemProvider(scheme: string): boolean {
+    return this.fsProviders.has(scheme);
   }
 
   private contentProviders = new Map<string, { provideTextDocumentContent: (uri: Uri) => string | Thenable<string> }>();
@@ -454,5 +547,19 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, ExtHostConfigura
   $acceptWorkspaceFoldersChanged(folders: dto.UriComponents[]): void {
     this.folders = folders.map(Uri.from);
     this.onDidChangeWorkspaceFoldersEmitter.fire();
+  }
+
+  $acceptFilesCreated(uris: dto.UriComponents[]): void {
+    this.onDidCreateFilesEmitter.fire({ files: uris.map(Uri.from) });
+  }
+
+  $acceptFilesDeleted(uris: dto.UriComponents[]): void {
+    this.onDidDeleteFilesEmitter.fire({ files: uris.map(Uri.from) });
+  }
+
+  $acceptFilesRenamed(files: Array<{ oldUri: dto.UriComponents; newUri: dto.UriComponents }>): void {
+    this.onDidRenameFilesEmitter.fire({
+      files: files.map((f) => ({ oldUri: Uri.from(f.oldUri), newUri: Uri.from(f.newUri) })),
+    });
   }
 }

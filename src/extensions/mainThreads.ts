@@ -50,6 +50,7 @@ import { openVsxDownloadUrl, vsixInstallFromUrl } from "../services/tauri/vsix";
 import { diskStamps } from "../services/diskStamps";
 import { extensionUiStore } from "./extensionUiStore";
 import { compatStore } from "./compatStore";
+import { toMonacoLanguageConfig } from "./languageRegistry";
 
 export interface MainThreadContext {
   rpc: IRPCProtocol;
@@ -63,6 +64,12 @@ export interface MainThreadContext {
 
 const BUILTIN_COMMANDS = new Set([
   "_agentz.updateCompat",
+  "_agentz.reportMissingApi",
+  "_agentz.showOpenDialog",
+  "_agentz.showSaveDialog",
+  "_agentz.secrets.get",
+  "_agentz.secrets.store",
+  "_agentz.secrets.delete",
   "setContext",
   "vscode.open",
   "revealLine",
@@ -149,6 +156,24 @@ export class MainThreadCommands implements MainThreadCommandsShape {
           compatStore.recordMissingPath(apiPath.trim());
         }
         return undefined;
+      }
+      case "_agentz.secrets.get": {
+        const [extensionId, key] = args as [string, string];
+        return invoke<string | null>("ext_secret_get", { extensionId, key })
+          .then((value) => ({ ok: true, value }))
+          .catch(() => ({ ok: false }));
+      }
+      case "_agentz.secrets.store": {
+        const [extensionId, key, value] = args as [string, string, string];
+        return invoke<void>("ext_secret_set", { extensionId, key, value })
+          .then(() => ({ ok: true }))
+          .catch(() => ({ ok: false }));
+      }
+      case "_agentz.secrets.delete": {
+        const [extensionId, key] = args as [string, string];
+        return invoke<void>("ext_secret_delete", { extensionId, key })
+          .then(() => ({ ok: true }))
+          .catch(() => ({ ok: false }));
       }
       case "_agentz.showOpenDialog": {
         return (async () => {
@@ -556,6 +581,96 @@ export class MainThreadLanguageFeatures implements MainThreadLanguageFeaturesSha
     });
     this.store(handle, d);
   }
+  $registerDocumentSemanticTokensProvider(
+    handle: number,
+    selector: string[],
+    legend: { tokenTypes: string[]; tokenModifiers: string[] },
+  ): void {
+    const d = monaco.languages.registerDocumentSemanticTokensProvider(selector, {
+      getLegend: () => legend,
+      provideDocumentSemanticTokens: async (model) => {
+        const res = await this.extHost.$provideDocumentSemanticTokens(handle, conv.uriToDto(model.uri));
+        if (!res) return null;
+        return { resultId: res.resultId, data: new Uint32Array(res.data) };
+      },
+      releaseDocumentSemanticTokens: () => undefined,
+    });
+    this.store(handle, d);
+  }
+  $registerInlayHintsProvider(handle: number, selector: string[]): void {
+    const d = monaco.languages.registerInlayHintsProvider(selector, {
+      provideInlayHints: async (model, range) => {
+        const hints = await this.extHost.$provideInlayHints(
+          handle,
+          conv.uriToDto(model.uri),
+          conv.fromMonacoRange(range),
+        );
+        if (!hints) return { hints: [], dispose: () => undefined };
+        return {
+          hints: hints.map((h) => ({
+            position: { lineNumber: h.position.line + 1, column: h.position.character + 1 },
+            label: h.label,
+            kind: h.kind,
+            tooltip: h.tooltip,
+            paddingLeft: h.paddingLeft,
+            paddingRight: h.paddingRight,
+          })),
+          dispose: () => undefined,
+        };
+      },
+    });
+    this.store(handle, d);
+  }
+  $registerColorProvider(handle: number, selector: string[]): void {
+    const d = monaco.languages.registerColorProvider(selector, {
+      provideDocumentColors: async (model) => {
+        const colors = await this.extHost.$provideDocumentColors(handle, conv.uriToDto(model.uri));
+        if (!colors) return [];
+        return colors.map((c) => ({
+          range: conv.toMonacoRange(c.range),
+          color: c.color,
+        }));
+      },
+      provideColorPresentations: async (model, colorInfo) => {
+        const pres = await this.extHost.$provideColorPresentations(
+          handle,
+          conv.uriToDto(model.uri),
+          colorInfo.color,
+          conv.fromMonacoRange(colorInfo.range),
+        );
+        if (!pres) return [];
+        return pres.map((p) => ({
+          label: p.label,
+          textEdit: p.textEdit ? conv.toMonacoTextEdit(p.textEdit) : undefined,
+        }));
+      },
+    });
+    this.store(handle, d);
+  }
+  $registerOnTypeFormattingProvider(handle: number, selector: string[], triggerCharacters: string[]): void {
+    const d = monaco.languages.registerOnTypeFormattingEditProvider(selector, {
+      autoFormatTriggerCharacters: triggerCharacters,
+      provideOnTypeFormattingEdits: async (model, position, ch) => {
+        const edits = await this.extHost.$provideOnTypeFormattingEdits(
+          handle,
+          conv.uriToDto(model.uri),
+          conv.toDtoPosition(position),
+          ch,
+        );
+        return edits ? edits.map(conv.toMonacoTextEdit) : undefined;
+      },
+    });
+    this.store(handle, d);
+  }
+  $setLanguageConfiguration(
+    handle: number,
+    languageId: string,
+    configuration: Record<string, unknown>,
+  ): void {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const d = monaco.languages.setLanguageConfiguration(languageId, toMonacoLanguageConfig(configuration) as any);
+    this.store(handle, d);
+  }
   $unregister(handle: number): void {
     this.disposables.get(handle)?.dispose();
     this.disposables.delete(handle);
@@ -605,19 +720,36 @@ export class MainThreadDiagnostics implements MainThreadDiagnosticsShape {
 // ── Editors ───────────────────────────────────────────────────────────────────
 
 export class MainThreadEditors implements MainThreadEditorsShape {
+  private readonly decorationStyles = new Map<string, { className: string; isWholeLine: boolean; styleEl?: HTMLStyleElement }>();
+  private readonly activeDecorations = new Map<string, string[]>();
+
   async $applyWorkspaceEdit(edit: WorkspaceEditDto): Promise<boolean> {
     let ok = true;
     for (const entry of edit.edits) {
-      const model = monaco.editor.getModel(conv.dtoToUri(entry.resource));
-      if (!model) {
+      const uri = conv.dtoToUri(entry.resource);
+      const model = monaco.editor.getModel(uri);
+      if (model) {
+        model.pushEditOperations(
+          [],
+          entry.edits.map((e) => ({ range: conv.toMonacoRange(e.range), text: e.text })),
+          () => null,
+        );
+        continue;
+      }
+      // File is not open in Monaco: apply text edits directly on disk.
+      const fullPath = uriToIdePath(uri);
+      if (!fullPath) {
         ok = false;
         continue;
       }
-      model.pushEditOperations(
-        [],
-        entry.edits.map((e) => ({ range: conv.toMonacoRange(e.range), text: e.text })),
-        () => null,
-      );
+      try {
+        const fc = await ideApi.readFile(fullPath);
+        const updated = applyTextEditsToString(fc.content, entry.edits);
+        const digest = await ideApi.writeFile(fullPath, updated, fc.sha256 ?? undefined);
+        if (digest) diskStamps.set(fullPath, digest);
+      } catch {
+        ok = false;
+      }
     }
     return ok;
   }
@@ -630,6 +762,97 @@ export class MainThreadEditors implements MainThreadEditorsShape {
       }
     }
   }
+  $registerDecorationType(key: string, options: Record<string, unknown>): void {
+    const className = `agentz-ext-deco-${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const cssProps: string[] = [];
+    if (typeof options.backgroundColor === "string") cssProps.push(`background-color: ${options.backgroundColor};`);
+    if (typeof options.color === "string") cssProps.push(`color: ${options.color} !important;`);
+    if (typeof options.border === "string") cssProps.push(`border: ${options.border};`);
+    if (typeof options.outline === "string") cssProps.push(`outline: ${options.outline};`);
+    if (typeof options.textDecoration === "string") cssProps.push(`text-decoration: ${options.textDecoration};`);
+    if (typeof options.fontStyle === "string") cssProps.push(`font-style: ${options.fontStyle};`);
+    if (typeof options.fontWeight === "string") cssProps.push(`font-weight: ${options.fontWeight};`);
+    if (typeof options.opacity === "string") cssProps.push(`opacity: ${options.opacity};`);
+    let styleEl: HTMLStyleElement | undefined;
+    if (typeof document !== "undefined" && cssProps.length > 0) {
+      styleEl = document.createElement("style");
+      styleEl.textContent = `.${className} { ${cssProps.join(" ")} }`;
+      document.head.appendChild(styleEl);
+    }
+    this.decorationStyles.set(key, {
+      className,
+      isWholeLine: options.isWholeLine === true,
+      styleEl,
+    });
+  }
+  $removeDecorationType(key: string): void {
+    const style = this.decorationStyles.get(key);
+    style?.styleEl?.remove();
+    this.decorationStyles.delete(key);
+    for (const [mapKey, ids] of [...this.activeDecorations.entries()]) {
+      if (!mapKey.endsWith(`::${key}`)) continue;
+      const uriStr = mapKey.slice(0, -(key.length + 2));
+      const model = monaco.editor.getModel(monaco.Uri.parse(uriStr));
+      if (model) model.deltaDecorations(ids, []);
+      this.activeDecorations.delete(mapKey);
+    }
+  }
+  $setDecorations(
+    uri: UriComponents,
+    key: string,
+    ranges: Array<{ range: IRange; hoverMessage?: string }>,
+  ): void {
+    const monacoUri = conv.dtoToUri(uri);
+    const model = monaco.editor.getModel(monacoUri);
+    if (!model) return;
+    const style = this.decorationStyles.get(key);
+    const mapKey = `${monacoUri.toString()}::${key}`;
+    const prev = this.activeDecorations.get(mapKey) ?? [];
+    const next = model.deltaDecorations(
+      prev,
+      ranges.map((r) => ({
+        range: conv.toMonacoRange(r.range),
+        options: {
+          isWholeLine: style?.isWholeLine ?? false,
+          inlineClassName: style?.isWholeLine ? undefined : style?.className,
+          className: style?.isWholeLine ? style?.className : undefined,
+          hoverMessage: r.hoverMessage ? { value: r.hoverMessage } : undefined,
+        },
+      })),
+    );
+    this.activeDecorations.set(mapKey, next);
+  }
+}
+
+function applyTextEditsToString(
+  content: string,
+  edits: Array<{ range: IRange; text: string }>,
+): string {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r\n|\n/);
+  const lineStarts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineStarts.push(offset);
+    offset += line.length + eol.length;
+  }
+  const offsetAt = (line: number, ch: number): number => {
+    const clampedLine = Math.max(0, Math.min(line, lines.length - 1));
+    const base = lineStarts[clampedLine] ?? content.length;
+    return Math.min(content.length, base + Math.max(0, ch));
+  };
+  const resolved = edits
+    .map((e) => ({
+      start: offsetAt(e.range.startLine, e.range.startCharacter),
+      end: offsetAt(e.range.endLine, e.range.endCharacter),
+      text: e.text,
+    }))
+    .sort((a, b) => b.start - a.start || b.end - a.end);
+  let out = content;
+  for (const r of resolved) {
+    out = out.slice(0, r.start) + r.text + out.slice(r.end);
+  }
+  return out;
 }
 
 // ── Workspace + filesystem + configuration ───────────────────────────────────
@@ -819,6 +1042,11 @@ export class MainThreadWebviews implements MainThreadWebviewsShape {
         .catch((error) => console.error("Failed to revoke extension webview resources:", error));
     }
     this.extHost.$onDidDispose(handle);
+  }
+  $registerWebviewViewProvider(viewId: string): void {
+    // Auto-resolve registered WebviewViewProviders so they surface immediately
+    // in the Extensions panel alongside WebviewPanels.
+    void this.extHost.$resolveWebviewView(viewId, viewId).catch(() => undefined);
   }
   /** Called by the WebviewHost component when the iframe posts to the extension. */
   postToExtension(handle: string, message: unknown): void {

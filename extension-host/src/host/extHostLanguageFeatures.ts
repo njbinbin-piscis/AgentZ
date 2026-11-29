@@ -31,6 +31,7 @@ export class ExtHostLanguageFeatures implements ExtHostLanguageFeaturesShape {
   private readonly proxy: MainThreadLanguageFeaturesShape;
   private nextHandle = 0;
   private readonly providers = new Map<number, unknown>();
+  private readonly workspaceSymbolProviders = new Map<number, any>();
 
   constructor(
     rpc: IRPCProtocol,
@@ -139,6 +140,52 @@ export class ExtHostLanguageFeatures implements ExtHostLanguageFeaturesShape {
   registerDocumentRangeFormattingEditProvider(selector: DocumentSelector, provider: any): types.Disposable {
     const handle = this.register(provider);
     this.proxy.$registerDocumentRangeFormattingProvider(handle, selectorToLanguages(selector));
+    return this.disposable(handle);
+  }
+  registerDocumentSemanticTokensProvider(
+    selector: DocumentSelector,
+    provider: any,
+    legend: { tokenTypes: string[]; tokenModifiers: string[] },
+  ): types.Disposable {
+    const handle = this.register(provider);
+    this.proxy.$registerDocumentSemanticTokensProvider(handle, selectorToLanguages(selector), {
+      tokenTypes: [...(legend?.tokenTypes ?? [])],
+      tokenModifiers: [...(legend?.tokenModifiers ?? [])],
+    });
+    return this.disposable(handle);
+  }
+  registerInlayHintsProvider(selector: DocumentSelector, provider: any): types.Disposable {
+    const handle = this.register(provider);
+    this.proxy.$registerInlayHintsProvider(handle, selectorToLanguages(selector));
+    return this.disposable(handle);
+  }
+  registerColorProvider(selector: DocumentSelector, provider: any): types.Disposable {
+    const handle = this.register(provider);
+    this.proxy.$registerColorProvider(handle, selectorToLanguages(selector));
+    return this.disposable(handle);
+  }
+  registerOnTypeFormattingEditProvider(
+    selector: DocumentSelector,
+    provider: any,
+    firstTriggerCharacter: string,
+    moreTriggerCharacters: string[] = [],
+  ): types.Disposable {
+    const handle = this.register(provider);
+    const triggers = [firstTriggerCharacter, ...moreTriggerCharacters].filter(Boolean);
+    this.proxy.$registerOnTypeFormattingProvider(handle, selectorToLanguages(selector), triggers);
+    return this.disposable(handle);
+  }
+  registerWorkspaceSymbolProvider(provider: any): types.Disposable {
+    const handle = this.nextHandle++;
+    this.workspaceSymbolProviders.set(handle, provider);
+    return new types.Disposable(() => {
+      this.workspaceSymbolProviders.delete(handle);
+    });
+  }
+  setLanguageConfiguration(languageId: string, configuration: Record<string, unknown>): types.Disposable {
+    const handle = this.nextHandle++;
+    const serialized = serializeLanguageConfig(configuration);
+    this.proxy.$setLanguageConfiguration(handle, languageId, serialized);
     return this.disposable(handle);
   }
 
@@ -323,6 +370,165 @@ export class ExtHostLanguageFeatures implements ExtHostLanguageFeaturesShape {
     if (!result) return undefined;
     return result.map((e: types.TextEdit) => conv.fromTextEdit(e));
   }
+
+  async $provideDocumentSemanticTokens(
+    handle: number,
+    uri: dto.UriComponents,
+  ): Promise<{ resultId?: string; data: number[] } | undefined> {
+    const provider = this.providers.get(handle) as any;
+    if (!provider) return undefined;
+    const doc = this.docFor(uri);
+    const res =
+      typeof provider.provideDocumentSemanticTokens === "function"
+        ? await provider.provideDocumentSemanticTokens(doc, NONE)
+        : typeof provider.provideDocumentRangeSemanticTokens === "function"
+          ? await provider.provideDocumentRangeSemanticTokens(
+              doc,
+              new types.Range(0, 0, Math.max(0, doc.lineCount - 1), 1_000_000),
+              NONE,
+            )
+          : undefined;
+    if (!res?.data) return undefined;
+    return {
+      resultId: res.resultId,
+      data: Array.from(res.data as ArrayLike<number>),
+    };
+  }
+
+  async $provideInlayHints(
+    handle: number,
+    uri: dto.UriComponents,
+    range: dto.IRange,
+  ): Promise<
+    | Array<{
+        position: dto.IPosition;
+        label: string;
+        kind?: number;
+        tooltip?: string;
+        paddingLeft?: boolean;
+        paddingRight?: boolean;
+      }>
+    | undefined
+  > {
+    const provider = this.providers.get(handle) as any;
+    if (!provider?.provideInlayHints) return undefined;
+    const result = await provider.provideInlayHints(this.docFor(uri), conv.toRange(range), NONE);
+    if (!result) return undefined;
+    return result.map((h: any) => ({
+      position: conv.fromPosition(h.position),
+      label:
+        typeof h.label === "string"
+          ? h.label
+          : Array.isArray(h.label)
+            ? h.label.map((p: any) => p?.value ?? "").join("")
+            : String(h.label ?? ""),
+      kind: typeof h.kind === "number" ? h.kind : undefined,
+      tooltip: typeof h.tooltip === "string" ? h.tooltip : h.tooltip?.value,
+      paddingLeft: Boolean(h.paddingLeft),
+      paddingRight: Boolean(h.paddingRight),
+    }));
+  }
+
+  async $provideDocumentColors(
+    handle: number,
+    uri: dto.UriComponents,
+  ): Promise<Array<{ range: dto.IRange; color: { red: number; green: number; blue: number; alpha: number } }> | undefined> {
+    const provider = this.providers.get(handle) as any;
+    if (!provider?.provideDocumentColors) return undefined;
+    const result = await provider.provideDocumentColors(this.docFor(uri), NONE);
+    if (!result) return undefined;
+    return result.map((c: any) => ({
+      range: conv.fromRange(c.range),
+      color: {
+        red: c.color?.red ?? 0,
+        green: c.color?.green ?? 0,
+        blue: c.color?.blue ?? 0,
+        alpha: c.color?.alpha ?? 1,
+      },
+    }));
+  }
+
+  async $provideColorPresentations(
+    handle: number,
+    uri: dto.UriComponents,
+    color: { red: number; green: number; blue: number; alpha: number },
+    range: dto.IRange,
+  ): Promise<Array<{ label: string; textEdit?: dto.TextEditDto }> | undefined> {
+    const provider = this.providers.get(handle) as any;
+    if (!provider?.provideColorPresentations) return undefined;
+    const result = await provider.provideColorPresentations(
+      color,
+      { document: this.docFor(uri), range: conv.toRange(range) },
+      NONE,
+    );
+    if (!result) return undefined;
+    return result.map((p: any) => ({
+      label: String(p.label ?? ""),
+      textEdit: p.textEdit ? conv.fromTextEdit(p.textEdit) : undefined,
+    }));
+  }
+
+  async $provideOnTypeFormattingEdits(
+    handle: number,
+    uri: dto.UriComponents,
+    position: dto.IPosition,
+    ch: string,
+  ): Promise<dto.TextEditDto[] | undefined> {
+    const provider = this.providers.get(handle) as any;
+    if (!provider?.provideOnTypeFormattingEdits) return undefined;
+    const opts = { tabSize: 2, insertSpaces: true };
+    const result = await provider.provideOnTypeFormattingEdits(
+      this.docFor(uri),
+      conv.toPosition(position),
+      ch,
+      opts,
+      NONE,
+    );
+    if (!result) return undefined;
+    return result.map((e: types.TextEdit) => conv.fromTextEdit(e));
+  }
+
+  async $provideWorkspaceSymbols(
+    query: string,
+  ): Promise<Array<{ name: string; kind: number; containerName?: string; location: dto.LocationDto }>> {
+    const out: Array<{ name: string; kind: number; containerName?: string; location: dto.LocationDto }> = [];
+    for (const provider of this.workspaceSymbolProviders.values()) {
+      if (!provider?.provideWorkspaceSymbols) continue;
+      try {
+        const res = await provider.provideWorkspaceSymbols(query, NONE);
+        if (!Array.isArray(res)) continue;
+        for (const sym of res) {
+          if (!sym?.location?.uri || !sym?.location?.range) continue;
+          out.push({
+            name: String(sym.name ?? ""),
+            kind: typeof sym.kind === "number" ? sym.kind : 0,
+            containerName: sym.containerName,
+            location: {
+              uri: sym.location.uri.toJSON(),
+              range: conv.fromRange(sym.location.range),
+            },
+          });
+        }
+      } catch {
+        /* ignore failing provider */
+      }
+    }
+    return out;
+  }
+}
+
+function serializeLanguageConfig(conf: Record<string, unknown>): Record<string, unknown> {
+  const serializeVal = (v: unknown): unknown => {
+    if (v instanceof RegExp) return v.source;
+    if (Array.isArray(v)) return v.map(serializeVal);
+    if (v && typeof v === "object") {
+      const obj: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v)) obj[k] = serializeVal(val);
+      return obj;
+    }
+    return v;
+  };
+  return serializeVal(conf) as Record<string, unknown>;
 }
 
 function normalizeLocations(result: unknown): dto.LocationDto[] | undefined {

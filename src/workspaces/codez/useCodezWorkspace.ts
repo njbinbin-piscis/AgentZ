@@ -18,6 +18,8 @@ import { fileUriString } from "../../services/tauri/editorUri";
 import { BROWSER_TAB_PATH, isBrowserTab, localFileUrl } from "./browserTab";
 import { OPEN_LINK_EVENT, openExternal, opensWithSystem, type OpenLinkDetail } from "../../services/linkRouter";
 import { rewriteRemoteBrowserUrl } from "../../extensions/remotePorts";
+import { customEditorRegistry } from "../../extensions/customEditorRegistry";
+import { extensionService } from "../../extensions/extensionService";
 import { openPath } from "../../services/tauri";
 import { getActiveChatSession } from "../../services/activeChatSession";
 import {
@@ -933,11 +935,19 @@ export function useCodezWorkspace({
       const current = () => capturedGeneration === editorGeneration.current && openRequests.current.get(path) === request;
       setFileLoading(path);
       setFileLoadError(null);
+      const hasCustomEditor = !readOnly && !!customEditorRegistry.match(path);
       try {
-        const fc = await ideApi.readFile(fullPath);
+        let fc: Awaited<ReturnType<typeof ideApi.readFile>> | null = null;
+        try {
+          fc = await ideApi.readFile(fullPath);
+        } catch (readErr) {
+          // Large binary files (>10 MiB, e.g. PDFs) can still be opened by a
+          // custom editor extension, which reads the file directly from disk.
+          if (!hasCustomEditor) throw readErr;
+        }
         if (!current() || tabsRef.current.some(tab => tab.path === path)) return;
-        if (fc.sha256) diskStamps.current.set(fullPath, fc.sha256);
-        if (fc.is_binary && fc.preview_data) {
+        if (fc?.sha256) diskStamps.current.set(fullPath, fc.sha256);
+        if (fc && fc.is_binary && fc.preview_data && !hasCustomEditor) {
           const newTab: OpenTab = {
             path,
             name: path.split("/").pop() || path,
@@ -953,7 +963,7 @@ export function useCodezWorkspace({
           setActiveTabPath(path);
           return;
         }
-        if (fc.is_binary) {
+        if (fc && fc.is_binary && !hasCustomEditor) {
           // Not viewable here: hand it to the system's default program.
           setFileLoading(null);
           openPath(fullPath).catch(() =>
@@ -964,12 +974,12 @@ export function useCodezWorkspace({
         const newTab: OpenTab = {
           path,
           name: path.split("/").pop() || path,
-          language: fc.language,
-          content: fc.content,
+          language: fc?.language ?? null,
+          content: fc && !fc.is_binary ? fc.content : "",
           isDirty: false,
           isReadOnly: readOnly,
           viewMode: isPlanDoc ? "preview" : "editor",
-          fileSize: fc.size,
+          fileSize: fc?.size,
         };
         setTabs((prev) => [...prev, newTab]);
         setActiveTabPath(path);
@@ -1123,6 +1133,21 @@ export function useCodezWorkspace({
     [activeTabPath, setTabs],
   );
 
+  // Keep extension host `window.tabGroups` synchronized with open editor tabs.
+  useEffect(() => {
+    if (!projectDir) return;
+    extensionService.syncTabs(
+      tabs
+        .filter((t) => !isBrowserTab(t.path) && !t.isDiff)
+        .map((t) => ({
+          fullPath: resolveArtifactFullPath(projectDir, t.path),
+          label: t.name,
+          isActive: t.path === activeTabPath,
+          isDirty: t.isDirty,
+        })),
+    );
+  }, [tabs, activeTabPath, projectDir]);
+
   // ─── Save file (Ctrl+S) ──────────────────────────────────────────
   // Uses refs so the latest tab content / projectDir are always used,
   // even if the user's keystrokes raced the React render cycle.
@@ -1155,6 +1180,7 @@ export function useCodezWorkspace({
         setTabs((prev) =>
           prev.map((t) => (t.path === path ? { ...t, isDirty: false } : t)),
         );
+        extensionService.notifyFileSaved(fullPath);
         scheduleWorkspaceRefresh({ git: true, force: true, delayMs: 0 });
         return true;
       } catch (e) {

@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import CodeEditor, { type EditorConflictBannerProps } from "./CodeEditor";
 import ImagePreview from "./ImagePreview";
@@ -7,6 +7,7 @@ import NotebookEditor from "../../extensions/notebook/NotebookEditor";
 import { customEditorRegistry } from "../../extensions/customEditorRegistry";
 import CustomEditorHost from "../../extensions/ui/CustomEditorHost";
 import { isHtmlPath, isMarkdownPath, isPreviewablePath } from "./FileIcon";
+import { resolveArtifactFullPath } from "../workz/artifactPaths";
 import type { OpenTab, TabViewMode } from "./types";
 import "./MarkdownPreview.css";
 import { buildHtmlPreviewSrcDoc } from "../../extensions/ui/webviewSecurity";
@@ -84,11 +85,25 @@ export default function FileViewer({
 }: FileViewerProps) {
   const { t } = useTranslation();
   const [previewBroken, setPreviewBroken] = useState(false);
+  const customEditorVersion = useSyncExternalStore(
+    customEditorRegistry.subscribe,
+    customEditorRegistry.getSnapshot,
+  );
   const storedMode = tab.viewMode ?? "editor";
   const viewMode = storedMode === "preview" && previewBroken ? "editor" : storedMode;
   useEffect(() => {
     setPreviewBroken(false);
   }, [tab.path]);
+
+  const custom = useMemo(
+    () => (!tab.isDiff ? customEditorRegistry.match(tab.path) : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tab.isDiff, tab.path, customEditorVersion],
+  );
+  const fullPath = useMemo(
+    () => (projectDir ? resolveArtifactFullPath(projectDir, tab.path) : tab.path),
+    [projectDir, tab.path],
+  );
 
   if (tab.isDiff && tab.originalContent !== undefined) {
     return (
@@ -115,14 +130,12 @@ export default function FileViewer({
     );
   }
 
-  const custom = !tab.isDiff ? customEditorRegistry.match(tab.path) : undefined;
-  if (custom && !tab.isReadOnly) {
+  if (custom && !tab.isReadOnly && !previewBroken) {
     return (
       <div className="agentz-file-view-body">
-        <PreviewErrorBoundary resetKey={`${tab.path}:${custom.viewType}`} onError={() => setPreviewBroken(true)}>
-          <CustomEditorHost filePath={tab.path} contribution={custom} />
+        <PreviewErrorBoundary resetKey={`${fullPath}:${custom.viewType}`} onError={() => setPreviewBroken(true)}>
+          <CustomEditorHost filePath={fullPath} contribution={custom} />
         </PreviewErrorBoundary>
-        {previewBroken && <div className="agentz-preview-failed">{t("ide.previewFailed")}</div>}
       </div>
     );
   }

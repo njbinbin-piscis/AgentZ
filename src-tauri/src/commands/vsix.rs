@@ -416,3 +416,101 @@ pub fn vsix_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<(),
     }
     Ok(())
 }
+
+// ── OS-protected ExtensionContext.secrets storage ────────────────────────────
+//
+// Extension secrets are stored sealed in `<global_config_dir>/ext-secrets.json`
+// using `piscis_kernel::security::secrets::SecretStore` (DPAPI on Windows,
+// Keychain on macOS, Secret Service on Linux).
+
+const EXT_SECRET_SEALED_PREFIX: &str = "sealed:";
+
+fn ext_secrets_path(dir: &Path) -> PathBuf {
+    dir.join("ext-secrets.json")
+}
+
+fn ext_secret_compound_key(extension_id: &str, key: &str) -> String {
+    format!("{extension_id}\u{001f}{key}")
+}
+
+fn load_ext_secrets_map(path: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ext_secrets_map(
+    path: &Path,
+    map: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[tauri::command]
+pub fn ext_secret_get(
+    app: AppHandle,
+    extension_id: String,
+    key: String,
+) -> Result<Option<String>, String> {
+    let dir = resolve_global_config_dir(&app)?;
+    let map = load_ext_secrets_map(&ext_secrets_path(&dir));
+    let ck = ext_secret_compound_key(&extension_id, &key);
+    let Some(raw) = map.get(&ck) else {
+        return Ok(None);
+    };
+    if let Some(hex) = raw.strip_prefix(EXT_SECRET_SEALED_PREFIX) {
+        let store = piscis_kernel::security::secrets::SecretStore::new(&dir)
+            .map_err(|_| "OS-protected secret store is unavailable".to_string())?;
+        let plain = store
+            .decrypt_hex(hex)
+            .map_err(|_| "stored extension secret could not be unsealed".to_string())?;
+        Ok(Some(plain))
+    } else {
+        Ok(Some(raw.clone()))
+    }
+}
+
+#[tauri::command]
+pub fn ext_secret_set(
+    app: AppHandle,
+    extension_id: String,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    let dir = resolve_global_config_dir(&app)?;
+    let path = ext_secrets_path(&dir);
+    let mut map = load_ext_secrets_map(&path);
+    let store = piscis_kernel::security::secrets::SecretStore::new(&dir)
+        .map_err(|_| "OS-protected secret store is unavailable".to_string())?;
+    let hex = store
+        .encrypt_hex(&value)
+        .map_err(|_| "extension secret could not be sealed".to_string())?;
+    map.insert(
+        ext_secret_compound_key(&extension_id, &key),
+        format!("{EXT_SECRET_SEALED_PREFIX}{hex}"),
+    );
+    save_ext_secrets_map(&path, &map)
+}
+
+#[tauri::command]
+pub fn ext_secret_delete(
+    app: AppHandle,
+    extension_id: String,
+    key: String,
+) -> Result<(), String> {
+    let dir = resolve_global_config_dir(&app)?;
+    let path = ext_secrets_path(&dir);
+    let mut map = load_ext_secrets_map(&path);
+    if map
+        .remove(&ext_secret_compound_key(&extension_id, &key))
+        .is_some()
+    {
+        save_ext_secrets_map(&path, &map)?;
+    }
+    Ok(())
+}

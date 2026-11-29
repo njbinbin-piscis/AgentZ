@@ -222,39 +222,114 @@ export function createApiFactory(services: Services) {
     getCommands: () => s.commands.getCommands(),
   };
 
-  const wrapEditor = (document: unknown) => ({
-    document,
-    selection: new types.Selection(0, 0, 0, 0),
-    selections: [new types.Selection(0, 0, 0, 0)],
-    visibleRanges: [new types.Range(0, 0, 0, 0)],
-    options: { tabSize: 2, insertSpaces: true },
-    viewColumn: types.ViewColumn.One,
-    edit: () => Promise.resolve(true),
-    insertSnippet: () => Promise.resolve(true),
-    setDecorations: () => undefined,
-    revealRange: () => undefined,
-    show: () => undefined,
-    hide: () => undefined,
-  });
+  let decorationSeq = 0;
+  const wrapEditor = (document: { uri?: types.Uri }) => {
+    const editor = {
+      document,
+      selection: new types.Selection(0, 0, 0, 0),
+      selections: [new types.Selection(0, 0, 0, 0)],
+      visibleRanges: [new types.Range(0, 0, 0, 0)],
+      options: { tabSize: 2, insertSpaces: true },
+      viewColumn: types.ViewColumn.One,
+      edit: async (
+        callback: (editBuilder: {
+          replace(location: types.Position | types.Range | types.Selection, value: string): void;
+          insert(location: types.Position, value: string): void;
+          delete(location: types.Range | types.Selection): void;
+          setEndOfLine(eol: types.EndOfLine): void;
+        }) => void,
+      ): Promise<boolean> => {
+        if (!document?.uri) return false;
+        const wsEdit = new types.WorkspaceEdit();
+        const builder = {
+          replace(loc: types.Position | types.Range | types.Selection, value: string) {
+            const range =
+              loc instanceof types.Range
+                ? loc
+                : new types.Range(loc, loc);
+            wsEdit.replace(document.uri!, range, value);
+          },
+          insert(loc: types.Position, value: string) {
+            wsEdit.insert(document.uri!, loc, value);
+          },
+          delete(loc: types.Range | types.Selection) {
+            wsEdit.delete(document.uri!, loc);
+          },
+          setEndOfLine() {
+            /* best-effort */
+          },
+        };
+        callback(builder);
+        return s.workspace.applyEdit(wsEdit);
+      },
+      insertSnippet: async (
+        snippet: { value?: string } | string,
+        location?: types.Position | types.Range,
+      ): Promise<boolean> => {
+        const raw = typeof snippet === "string" ? snippet : snippet?.value ?? "";
+        // Strip VS Code tabstop syntax (`$0`, `${1:default}`) to plain text.
+        const plain = raw
+          .replace(/\$\{\d+:([^}]*)\}/g, "$1")
+          .replace(/\$\{\d+\}/g, "")
+          .replace(/\$\d+/g, "");
+        const target = location ?? editor.selection;
+        return editor.edit((eb) => eb.replace(target, plain));
+      },
+      setDecorations: (
+        decorationType: { key?: string } | undefined,
+        rangesOrOptions: Array<types.Range | { range: types.Range; hoverMessage?: string | { value?: string } }>,
+      ) => {
+        if (!document?.uri || !decorationType?.key) return;
+        const mapped = (rangesOrOptions ?? []).map((item) => {
+          const r = item instanceof types.Range ? item : item.range;
+          const hover =
+            item instanceof types.Range
+              ? undefined
+              : typeof item.hoverMessage === "string"
+                ? item.hoverMessage
+                : item.hoverMessage?.value;
+          return {
+            range: {
+              startLine: r.start.line,
+              startCharacter: r.start.character,
+              endLine: r.end.line,
+              endCharacter: r.end.character,
+            },
+            hoverMessage: hover,
+          };
+        });
+        s.workspace.editorsProxy.$setDecorations(document.uri.toJSON(), decorationType.key, mapped);
+      },
+      revealRange: (range: types.Range) => {
+        if (!document?.uri || !range) return;
+        s.workspace.editorsProxy.$revealRange(document.uri.toJSON(), {
+          startLine: range.start.line,
+          startCharacter: range.start.character,
+          endLine: range.end.line,
+          endCharacter: range.end.character,
+        });
+      },
+      show: () => undefined,
+      hide: () => undefined,
+    };
+    return editor;
+  };
 
   const tabGroups = {
-    all: [] as unknown[],
-    activeTabGroup: {
-      isActive: true,
-      viewColumn: types.ViewColumn.One,
-      activeTab: undefined,
-      tabs: [] as unknown[],
+    get activeTabGroup() {
+      const tabs = s.documents.getTabs();
+      return {
+        isActive: true,
+        viewColumn: types.ViewColumn.One,
+        activeTab: s.documents.getActiveTab(),
+        tabs,
+      };
     },
-    onDidChangeTabGroups: new types.EventEmitter<{
-      opened: readonly unknown[];
-      closed: readonly unknown[];
-      changed: readonly unknown[];
-    }>().event,
-    onDidChangeTabs: new types.EventEmitter<{
-      opened: readonly unknown[];
-      closed: readonly unknown[];
-      changed: readonly unknown[];
-    }>().event,
+    get all() {
+      return [this.activeTabGroup];
+    },
+    onDidChangeTabGroups: s.documents.onDidChangeTabGroupsEmitter.event,
+    onDidChangeTabs: s.documents.onDidChangeTabsEmitter.event,
     close: () => Promise.resolve(true),
   };
 
@@ -346,8 +421,10 @@ export function createApiFactory(services: Services) {
     createTreeView: (viewId: string, options: any) => s.treeViews.createTreeView(viewId, options),
     createWebviewPanel: (viewType: string, title: string, showOptions: any, options?: any) =>
       s.webviews.createWebviewPanel(viewType, title, showOptions, options),
-    registerWebviewViewProvider: () => s.webviews.registerWebviewViewProvider(),
-    registerWebviewPanelSerializer: noopDisposable,
+    registerWebviewViewProvider: (viewId: string, provider: any, options?: any) =>
+      s.webviews.registerWebviewViewProvider(viewId, provider, options),
+    registerWebviewPanelSerializer: (viewType: string, serializer: any) =>
+      s.webviews.registerWebviewPanelSerializer(viewType, serializer),
     registerCustomEditorProvider: (
       viewType: string,
       provider: unknown,
@@ -357,7 +434,14 @@ export function createApiFactory(services: Services) {
     registerFileDecorationProvider: noopDisposable,
     registerTerminalLinkProvider: noopDisposable,
     registerTerminalProfileProvider: noopDisposable,
-    createTextEditorDecorationType: noopDisposable,
+    createTextEditorDecorationType: (options: Record<string, unknown> = {}) => {
+      const key = `ext-deco-${decorationSeq++}`;
+      s.workspace.editorsProxy.$registerDecorationType(key, options ?? {});
+      return {
+        key,
+        dispose: () => s.workspace.editorsProxy.$removeDecorationType(key),
+      };
+    },
     tabGroups,
     activeColorTheme: { kind: types.ColorThemeKind.Dark },
     onDidChangeActiveColorTheme: new types.EventEmitter<{ kind: number }>().event,
@@ -485,6 +569,18 @@ export function createApiFactory(services: Services) {
             languageId: "plaintext",
             versionId: 1,
             lines: virtual.split(/\r?\n/),
+            eol: "\n",
+          });
+          return s.documents.getDocument(uri.toJSON());
+        }
+        if (s.workspace.hasFileSystemProvider(uri.scheme)) {
+          const bytes = await workspace.fs.readFile(uri);
+          const text = new TextDecoder().decode(bytes);
+          s.documents.$acceptModelOpened({
+            uri: uri.toJSON(),
+            languageId: "plaintext",
+            versionId: 1,
+            lines: text.split(/\r?\n/),
             eol: "\n",
           });
           return s.documents.getDocument(uri.toJSON());
@@ -644,28 +740,33 @@ export function createApiFactory(services: Services) {
       s.notebook.registerNotebookSerializer(viewType, serializer),
     registerTextDocumentContentProvider: (scheme: string, provider: { provideTextDocumentContent: (uri: types.Uri) => string | Thenable<string> }) =>
       s.workspace.registerTextDocumentContentProvider(scheme, provider),
-    registerFileSystemProvider: noopDisposable,
+    registerFileSystemProvider: (
+      scheme: string,
+      provider: any,
+      options?: { isCaseSensitive?: boolean; isReadonly?: boolean | { value: string } },
+    ) => s.workspace.registerFileSystemProvider(scheme, provider, options),
     registerPortAttributesProvider: noopDisposable,
-    applyEdit: () => s.workspace.applyEdit(),
-    save: () => Promise.resolve(undefined),
-    saveAs: () => Promise.resolve(undefined),
-    saveAll: () => Promise.resolve(true),
+    applyEdit: (edit: types.WorkspaceEdit) => s.workspace.applyEdit(edit),
+    save: (uri: types.Uri) => s.workspace.save(uri),
+    saveAs: async (uri: types.Uri) => s.workspace.save(uri),
+    saveAll: async () => {
+      const results = await Promise.all(s.documents.all().map((d) => s.workspace.save(d.uri)));
+      return results.every(Boolean);
+    },
     onDidChangeConfiguration: s.workspace.onDidChangeConfigurationEmitter.event,
     onDidChangeWorkspaceFolders: s.workspace.onDidChangeWorkspaceFoldersEmitter.event,
     onDidOpenTextDocument: s.documents.onDidOpenEmitter.event,
     onDidCloseTextDocument: s.documents.onDidCloseEmitter.event,
     onDidChangeTextDocument: s.documents.onDidChangeEmitter.event,
-    onDidSaveTextDocument: new types.EventEmitter<unknown>().event,
-    onWillSaveTextDocument: new types.EventEmitter<unknown>().event,
+    onDidSaveTextDocument: s.documents.onDidSaveEmitter.event,
+    onWillSaveTextDocument: s.documents.onWillSaveEmitter.event,
     onDidOpenNotebookDocument: new types.EventEmitter<unknown>().event,
     onDidCloseNotebookDocument: new types.EventEmitter<unknown>().event,
     onDidChangeNotebookDocument: new types.EventEmitter<unknown>().event,
     onDidSaveNotebookDocument: new types.EventEmitter<unknown>().event,
-    onDidCreateFiles: new types.EventEmitter<{ readonly files: readonly types.Uri[] }>().event,
-    onDidDeleteFiles: new types.EventEmitter<{ readonly files: readonly types.Uri[] }>().event,
-    onDidRenameFiles: new types.EventEmitter<{
-      readonly files: readonly { readonly oldUri: types.Uri; readonly newUri: types.Uri }[];
-    }>().event,
+    onDidCreateFiles: s.workspace.onDidCreateFilesEmitter.event,
+    onDidDeleteFiles: s.workspace.onDidDeleteFilesEmitter.event,
+    onDidRenameFiles: s.workspace.onDidRenameFilesEmitter.event,
     onWillCreateFiles: new types.EventEmitter<unknown>().event,
     onWillDeleteFiles: new types.EventEmitter<unknown>().event,
     onWillRenameFiles: new types.EventEmitter<unknown>().event,
@@ -675,7 +776,8 @@ export function createApiFactory(services: Services) {
   const languages = {
     match: (selector: unknown, document: { uri?: types.Uri; languageId?: string; fileName?: string }) =>
       matchDocumentSelector(selector, document),
-    setLanguageConfiguration: noopDisposable,
+    setLanguageConfiguration: (language: string, configuration: Record<string, unknown>) =>
+      s.languageFeatures.setLanguageConfiguration(language, configuration),
     getDiagnostics: () => [],
     onDidChangeDiagnostics: new types.EventEmitter<{ readonly uris: readonly types.Uri[] }>().event,
     createLanguageStatusItem: (id: string, selector: unknown) => ({
@@ -711,12 +813,24 @@ export function createApiFactory(services: Services) {
       s.languageFeatures.registerDocumentHighlightProvider(sel, provider),
     registerDocumentSymbolProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerDocumentSymbolProvider(sel, provider),
-    registerWorkspaceSymbolProvider: noopDisposable,
+    registerWorkspaceSymbolProvider: (provider: any) =>
+      s.languageFeatures.registerWorkspaceSymbolProvider(provider),
     registerDocumentFormattingEditProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerDocumentFormattingEditProvider(sel, provider),
     registerDocumentRangeFormattingEditProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerDocumentRangeFormattingEditProvider(sel, provider),
-    registerOnTypeFormattingEditProvider: noopDisposable,
+    registerOnTypeFormattingEditProvider: (
+      sel: any,
+      provider: any,
+      firstTriggerCharacter: string,
+      ...moreTriggerCharacters: string[]
+    ) =>
+      s.languageFeatures.registerOnTypeFormattingEditProvider(
+        sel,
+        provider,
+        firstTriggerCharacter,
+        moreTriggerCharacters,
+      ),
     registerCodeActionsProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerCodeActionsProvider(sel, provider),
     registerCodeLensProvider: (sel: any, provider: any) =>
@@ -731,18 +845,28 @@ export function createApiFactory(services: Services) {
       s.languageFeatures.registerRenameProvider(sel, provider),
     registerDocumentLinkProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerDocumentLinkProvider(sel, provider),
-    registerColorProvider: noopDisposable,
+    registerColorProvider: (sel: any, provider: any) =>
+      s.languageFeatures.registerColorProvider(sel, provider),
     registerFoldingRangeProvider: (sel: any, provider: any) =>
       s.languageFeatures.registerFoldingRangeProvider(sel, provider),
     registerSelectionRangeProvider: noopDisposable,
     registerCallHierarchyProvider: noopDisposable,
     registerTypeHierarchyProvider: noopDisposable,
     registerLinkedEditingRangeProvider: noopDisposable,
-    registerInlayHintsProvider: noopDisposable,
+    registerInlayHintsProvider: (sel: any, provider: any) =>
+      s.languageFeatures.registerInlayHintsProvider(sel, provider),
     registerInlineValuesProvider: noopDisposable,
     registerInlineCompletionItemProvider: noopDisposable,
-    registerDocumentSemanticTokensProvider: noopDisposable,
-    registerDocumentRangeSemanticTokensProvider: noopDisposable,
+    registerDocumentSemanticTokensProvider: (
+      sel: any,
+      provider: any,
+      legend: { tokenTypes: string[]; tokenModifiers: string[] },
+    ) => s.languageFeatures.registerDocumentSemanticTokensProvider(sel, provider, legend),
+    registerDocumentRangeSemanticTokensProvider: (
+      sel: any,
+      provider: any,
+      legend: { tokenTypes: string[]; tokenModifiers: string[] },
+    ) => s.languageFeatures.registerDocumentSemanticTokensProvider(sel, provider, legend),
     registerEvaluatableExpressionProvider: noopDisposable,
     registerDocumentDropEditProvider: noopDisposable,
     registerDocumentPasteEditProvider: noopDisposable,
@@ -999,22 +1123,29 @@ export function createApiFactory(services: Services) {
     const wrap = (ns: Record<string, unknown>, name: string) =>
       wrapMissingApiNamespace(ns, `vscode.${name}`, extension.id, reportMissing);
 
-    const windowNs = {
-      ...window,
-      createWebviewPanel: (viewType: string, title: string, showOptions: any, options?: any) =>
-        s.webviews.createWebviewPanel(viewType, title, showOptions, options, extension.extensionPath),
-      registerCustomEditorProvider: (
-        viewType: string,
-        provider: unknown,
-        options?: unknown,
-      ) =>
-        s.webviews.registerCustomEditorProvider(
-          viewType,
-          provider as never,
-          options,
-          extension.extensionPath,
-        ),
-    };
+    const windowNs = Object.defineProperties(
+      {},
+      {
+        ...Object.getOwnPropertyDescriptors(window),
+        ...Object.getOwnPropertyDescriptors({
+          createWebviewPanel: (viewType: string, title: string, showOptions: any, options?: any) =>
+            s.webviews.createWebviewPanel(viewType, title, showOptions, options, extension.extensionPath),
+          registerWebviewViewProvider: (viewId: string, provider: any, options?: any) =>
+            s.webviews.registerWebviewViewProvider(viewId, provider, options, extension.extensionPath),
+          registerCustomEditorProvider: (
+            viewType: string,
+            provider: unknown,
+            options?: unknown,
+          ) =>
+            s.webviews.registerCustomEditorProvider(
+              viewType,
+              provider as never,
+              options,
+              extension.extensionPath,
+            ),
+        }),
+      },
+    );
 
     return {
       // Export all concrete runtime classes and enums from types-impl
