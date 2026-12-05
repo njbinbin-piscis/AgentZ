@@ -80,6 +80,7 @@ pub fn ensure_pool_patrol(app: &AppHandle, project_dir: &str) {
             return;
         }
     }
+    crate::runtime::botz_worktree::ensure_excluded(std::path::Path::new(&dir));
     let app = app.clone();
     tokio::spawn(async move {
         run_patrol(app, dir.clone()).await;

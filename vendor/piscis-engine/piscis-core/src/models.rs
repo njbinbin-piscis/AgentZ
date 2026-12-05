@@ -35,6 +35,18 @@ pub struct KoiTodo {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Where a todo's isolated git worktree lives and what it was based on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TodoWorktree {
+    pub todo_id: String,
+    /// Ref the branch should start from; `None` means the project's HEAD.
+    pub base_ref: Option<String>,
+    /// Commit the branch was created from (diff base for review).
+    pub base_sha: Option<String>,
+    /// Current worktree directory; `None` once removed.
+    pub worktree_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolSession {
     pub id: String,

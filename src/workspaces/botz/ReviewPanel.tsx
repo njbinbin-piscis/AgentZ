@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { KoiTodo } from "../../services/tauri/pool";
-import { botzOpenPr, botzReviewTodo, botzTodoDiff, type TodoDiff } from "../../services/tauri/botz";
+import { openPath } from "../../services/tauri";
+import {
+  botzDiscardTodoWorkspace,
+  botzOpenPr,
+  botzReviewTodo,
+  botzTodoDiff,
+  botzTodoWorkspace,
+  type TodoDiff,
+  type TodoWorkspace,
+} from "../../services/tauri/botz";
 
 export interface DiffLine {
   kind: "file" | "hunk" | "add" | "remove" | "context" | "meta";
@@ -62,6 +71,25 @@ export default function ReviewPanel({
   useEffect(() => {
     botzTodoDiff(projectDir, todo.id).then(setDiff, (e) => setError(String(e)));
   }, [projectDir, todo.id]);
+
+  const [workspace, setWorkspace] = useState<TodoWorkspace | null>(null);
+  useEffect(() => {
+    botzTodoWorkspace(projectDir, todo.id).then(setWorkspace, () => setWorkspace(null));
+  }, [projectDir, todo.id]);
+
+  const discard = async () => {
+    if (!window.confirm(t("botz.discardConfirm", { defaultValue: "Discard this member's work? The workspace and branch are deleted and the todo is cancelled." }))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await botzDiscardTodoWorkspace(projectDir, todo.id);
+      onDone(t("botz.discarded", { defaultValue: "work discarded" }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const lines = useMemo(() => (diff ? parseUnifiedDiff(diff.diff) : []), [diff]);
 
@@ -145,6 +173,16 @@ export default function ReviewPanel({
             <button type="button" disabled={busy} onClick={() => void review(false)}>
               {t("botz.requestChanges")}
             </button>
+            {workspace?.exists && workspace.path && (
+              <button type="button" disabled={busy} onClick={() => void openPath(workspace.path as string).catch((e) => setError(String(e)))}>
+                {t("botz.openWorkspace", { defaultValue: "Open workspace" })}
+              </button>
+            )}
+            {diff?.branch && (
+              <button type="button" disabled={busy} onClick={() => void discard()}>
+                {t("botz.discardWork", { defaultValue: "Discard work" })}
+              </button>
+            )}
             {diff?.branch && (
               <button type="button" disabled={busy} onClick={() => void openPr()}>
                 {t("botz.openPr", { defaultValue: "Open PR" })}

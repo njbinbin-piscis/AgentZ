@@ -555,14 +555,22 @@ pub async fn botz_todo_diff(
     project_dir: String,
     todo_id: String,
 ) -> Result<TodoDiff, String> {
-    let branch = {
+    let (branch, base_sha) = {
         let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
         let db = db.lock().await;
-        db.get_koi_todo(&todo_id)
+        let branch = db
+            .get_koi_todo(&todo_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("todo '{todo_id}' not found"))?
             .git_branch
-            .filter(|b| !b.trim().is_empty())
+            .filter(|b| !b.trim().is_empty());
+        let base = db
+            .get_todo_worktree(&todo_id)
+            .ok()
+            .flatten()
+            .and_then(|w| w.base_sha)
+            .filter(|s| !s.trim().is_empty());
+        (branch, base)
     };
     let dir = Path::new(&project_dir);
     let Some(branch) = branch else {
@@ -574,7 +582,13 @@ pub async fn botz_todo_diff(
             truncated: false,
         });
     };
-    let range = format!("HEAD...{branch}");
+    // The commit the member branch started from, so the diff shows only the member's work even
+    // after the room moved on. Older todos have no record and fall back to the room HEAD.
+    let base_label = base_sha.as_deref().map(|s| s.chars().take(8).collect::<String>());
+    let range = match base_sha.as_deref() {
+        Some(sha) => format!("{sha}..{branch}"),
+        None => format!("HEAD...{branch}"),
+    };
     let stat = run_git(dir, &["diff", "--stat", &range]).await?;
     let mut diff = run_git(dir, &["diff", "--no-color", &range]).await?;
     let truncated = diff.len() > MAX_DIFF_BYTES;
@@ -585,7 +599,71 @@ pub async fn botz_todo_diff(
         }
         diff.truncate(cut);
     }
-    Ok(TodoDiff { branch: Some(branch), base: "HEAD".into(), stat, diff, truncated })
+    Ok(TodoDiff { branch: Some(branch), base: base_label.unwrap_or_else(|| "HEAD".into()), stat, diff, truncated })
+}
+
+#[derive(Debug, Serialize)]
+pub struct TodoWorkspace {
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub exists: bool,
+}
+
+/// Where a todo's member workspace lives (for the "open workspace" button).
+#[tauri::command]
+pub async fn botz_todo_workspace(
+    app: AppHandle,
+    project_dir: String,
+    todo_id: String,
+) -> Result<TodoWorkspace, String> {
+    let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    let db = db.lock().await;
+    let branch = db
+        .get_koi_todo(&todo_id)
+        .map_err(|e| e.to_string())?
+        .and_then(|t| t.git_branch)
+        .filter(|b| !b.trim().is_empty());
+    let path = db
+        .get_todo_worktree(&todo_id)
+        .ok()
+        .flatten()
+        .and_then(|w| w.worktree_path)
+        .filter(|p| !p.trim().is_empty());
+    let exists = path.as_deref().map(|p| Path::new(p).exists()).unwrap_or(false);
+    Ok(TodoWorkspace { branch, path, exists })
+}
+
+/// Throw a todo's work away: remove its workspace and delete its branch. The todo itself is
+/// cancelled. This cannot be undone, so the UI asks first.
+#[tauri::command]
+pub async fn botz_discard_todo_workspace(
+    app: AppHandle,
+    project_dir: String,
+    todo_id: String,
+) -> Result<(), String> {
+    let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    {
+        let guard = db.lock().await;
+        let todo = guard
+            .get_koi_todo(&todo_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("todo '{todo_id}' not found"))?;
+        if todo.status == "in_progress" {
+            return Err("this todo is running; stop it before discarding its work".into());
+        }
+    }
+    let store = piscis_kernel::pool::store::PoolStore::new(db.clone());
+    piscis_kernel::pool::coordinator::release_todo_worktree(&store, &todo_id, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    {
+        let guard = db.lock().await;
+        guard
+            .update_koi_todo(&todo_id, None, None, Some("cancelled"), None)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_board_changed(&app);
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -667,6 +745,7 @@ pub async fn botz_review_todo(
     feedback: Option<String>,
 ) -> Result<ReviewOutcome, String> {
     let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    let db_arc = db.clone();
     let todo = {
         let db = db.lock().await;
         db.get_koi_todo(&todo_id)
@@ -683,15 +762,30 @@ pub async fn botz_review_todo(
         let mut merged = false;
         let mut message = "approved".to_string();
         if let Some(branch) = todo.git_branch.as_deref().filter(|b| !b.trim().is_empty()) {
-            let results = piscis_kernel::pool::git::merge_koi_branches(Path::new(&project_dir), None, Some(branch))
-                .await
-                .map_err(|e| e.to_string())?;
+            // Merge into the branch the room has checked out, without ever switching it, and
+            // keep the member worktree until the merge has succeeded.
+            let root = crate::runtime::botz_worktree::root_for(Path::new(&project_dir));
+            let result = piscis_kernel::pool::git::merge_koi_branch_into(
+                Path::new(&project_dir),
+                branch,
+                None,
+                Some(&root),
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let results = [result];
             let db = db.lock().await;
             match results.first().map(|r| &r.outcome) {
                 Some(MergeOutcome::Merged) => {
                     merged = true;
                     message = format!("merged {branch}");
                     let _ = db.set_koi_todo_integration_status(&todo_id, piscis_core::integration::INTEGRATION_MERGED);
+                    drop(db);
+                    let store = piscis_kernel::pool::store::PoolStore::new(db_arc.clone());
+                    if let Err(e) = piscis_kernel::pool::coordinator::release_todo_worktree(&store, &todo_id, true).await {
+                        tracing::warn!(target: "botz", "merged {branch} but could not clean its workspace: {e}");
+                    }
                 }
                 Some(MergeOutcome::Conflict { message: m }) | Some(MergeOutcome::Error { message: m }) => {
                     let _ = db.set_koi_todo_integration_status(&todo_id, piscis_core::integration::INTEGRATION_CONFLICT);

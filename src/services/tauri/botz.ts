@@ -81,6 +81,22 @@ export function botzTodoDiff(projectDir: string, todoId: string): Promise<TodoDi
   return invoke<TodoDiff>("botz_todo_diff", { projectDir, todoId });
 }
 
+export interface TodoWorkspace {
+  branch: string | null;
+  path: string | null;
+  exists: boolean;
+}
+
+/** Where the todo's member workspace (git worktree) lives. */
+export function botzTodoWorkspace(projectDir: string, todoId: string): Promise<TodoWorkspace> {
+  return invoke<TodoWorkspace>("botz_todo_workspace", { projectDir, todoId });
+}
+
+/** Remove the todo's workspace and branch and cancel the todo. Cannot be undone. */
+export function botzDiscardTodoWorkspace(projectDir: string, todoId: string): Promise<void> {
+  return invoke<void>("botz_discard_todo_workspace", { projectDir, todoId });
+}
+
 export interface ReviewOutcome {
   status: string;
   merged: boolean;

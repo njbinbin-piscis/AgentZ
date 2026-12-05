@@ -90,6 +90,7 @@ pub fn run() {
         .setup(|app| {
             commands::project_scope::install_main_lifecycle(app.handle())?;
             init_logging(app.handle());
+            runtime::botz_worktree::configure();
             let previous_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 tracing::error!(panic = %info, backtrace = %std::backtrace::Backtrace::force_capture(), "Rust panic");
@@ -251,6 +252,8 @@ pub fn run() {
             commands::agent_task::agent_task_merge,
             commands::agent_task::agent_task_merge_preview,
             commands::agent_task::agent_task_discard,
+            commands::botz::botz_todo_workspace,
+            commands::botz::botz_discard_todo_workspace,
             commands::agent_task::agent_task_open_pr,
             // Embedded browser panel (CDP via chromiumoxide)
             commands::browser::browser_navigate,

@@ -180,6 +180,7 @@ Tool calls this turn: {}
                 kind: mem.kind.clone(),
                 evidence_session_id: Some(session_id.clone()),
                 evidence_tool_use_id: None,
+                ..Default::default()
             };
             let _ = pdb.save_memory_structured(
                 &mem.content,

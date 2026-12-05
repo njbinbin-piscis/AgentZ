@@ -5,6 +5,23 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.83] - 2026-12-06
+
+### Fixed
+
+- **BotZ: a member's second turn on the same todo no longer loses its isolated workspace.** After a review round, a retry or a restart the member's git branch already existed, `git worktree add -b` refused it, and the turn silently ran inside the room's own checkout. Worktree removal also always failed (git ran from a directory that is not a repository), and when no worktree could be created the end-of-turn commit swept the user's uncommitted changes into a commit. Engine `v0.8.86` fixes all three.
+
+### Changed
+
+- **BotZ member workspaces live for the whole todo** under `<project>/.agentz-worktrees/botz/<member>-<todo>` and are listed in `.git/info/exclude`. "Request changes" keeps the same workspace and branch, so a member continues its earlier work instead of starting over.
+- **A todo that cannot get an isolated workspace is blocked with the reason** instead of writing into the user's checkout. Repositories without a commit, and folders that are not repositories, keep working as before.
+- **Approve merges without switching your branch.** The member branch is merged into the branch the room has checked out (in place, or in a temporary worktree when another branch is the target); conflicts are aborted and reported. After a successful merge the workspace and branch are removed.
+- The review diff starts at the commit the member branch was created from, so it shows only the member's work after the room moved on.
+- Engine pin advanced to `v0.8.86` (carries the earlier `fix/p0-collab-audit` work: dependency resolution, review gate, merge safety, crash recovery, memory tier schema).
+
+### Added
+
+- **Review panel: "Open workspace" and "Discard work".** Discard removes the workspace and branch and cancels the todo, after a confirmation.
 ## [1.0.82] - 2026-11-30
 
 ### Added

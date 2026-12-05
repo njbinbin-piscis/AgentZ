@@ -55,6 +55,11 @@ impl Tool for MemoryStoreTool {
                     "type": "string",
                     "enum": ["private", "project", "global"],
                     "description": "For 'save': memory scope. 'private' (default) for personal, 'project' for shared project knowledge, 'global' for organization-wide."
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["context", "daily", "core"],
+                    "description": "For 'save': distillation tier. 'context' (default) for fresh working memory, 'daily' for distilled recurring knowledge, 'core' for durable long-lived facts. Promotions are also performed automatically by the distiller."
                 }
             }
         })
@@ -88,6 +93,10 @@ impl MemoryStoreTool {
         };
         let category = input["category"].as_str().unwrap_or("general");
         let scope_type = input["scope"].as_str().unwrap_or("private");
+        let tier = match input["tier"].as_str() {
+            Some(t) if matches!(t, "context" | "daily" | "core") => Some(t.to_string()),
+            _ => None,
+        };
         let scope_id = match scope_type {
             "project" => ctx
                 .pool_session_id
@@ -107,7 +116,7 @@ impl MemoryStoreTool {
         };
 
         let db = self.db.lock().await;
-        match db.save_memory(
+        match db.save_memory_structured(
             content,
             category,
             0.9,
@@ -116,13 +125,18 @@ impl MemoryStoreTool {
             scope_type,
             scope_id,
             project_scope_id,
+            crate::store::db::MemorySaveExtras {
+                tier,
+                ..Default::default()
+            },
         ) {
             Ok(mem) => Ok(ToolResult::ok(format!(
-                "Memory saved.\nID: {}\nCategory: {}\nScope: {} ({})\nContent: {}",
+                "Memory saved.\nID: {}\nCategory: {}\nScope: {} ({})\nTier: {}\nContent: {}",
                 &mem.id[..8.min(mem.id.len())],
                 category,
                 scope_type,
                 ctx.memory_owner_id,
+                mem.tier,
                 content
             ))),
             Err(e) => Ok(ToolResult::err(format!("Failed to save memory: {}", e))),
@@ -160,9 +174,10 @@ impl MemoryStoreTool {
                             &format!(" [{}]", m.scope_type)
                         };
                         format!(
-                            "[{}] [{}]{} {}",
+                            "[{}] [{}] [{}]{} {}",
                             &m.id[..8.min(m.id.len())],
                             m.category,
+                            m.tier,
                             scope_tag,
                             m.content
                         )
@@ -201,9 +216,10 @@ impl MemoryStoreTool {
                     .iter()
                     .map(|m| {
                         format!(
-                            "[{}] [{}] {}",
+                            "[{}] [{}] [{}] {}",
                             &m.id[..8.min(m.id.len())],
                             m.category,
+                            m.tier,
                             m.content
                         )
                     })

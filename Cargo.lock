@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agentz-desktop"
-version = "1.0.82"
+version = "1.0.83"
 dependencies = [
  "aes",
  "agentz-task-state",

@@ -1,4 +1,4 @@
-﻿//! IDE-domain commands — file tree, file I/O, git integration, terminal PTY,
+//! IDE-domain commands — file tree, file I/O, git integration, terminal PTY,
 //! and file-change event bridge for the embedded Monaco Editor IDE.
 //!
 //! All commands are registered as Tauri commands by `app::bootstrap`.
@@ -924,6 +924,7 @@ fn search_dir_recursive(
                 | "dist"
                 | "build"
                 | ".koi-worktrees"
+                | ".agentz-worktrees"
                 | ".qoder"
                 | ".next"
                 | ".turbo"

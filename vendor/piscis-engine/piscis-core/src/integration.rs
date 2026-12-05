@@ -9,8 +9,17 @@ pub const INTEGRATION_NONE: &str = "none";
 pub const INTEGRATION_READY: &str = "ready";
 pub const INTEGRATION_MERGED: &str = "merged";
 pub const INTEGRATION_CONFLICT: &str = "conflict";
+/// D3.3: a non-conflict merge failure (missing branch, dirty tree, git error)
+/// is distinct from a real content conflict so the UI / supervisor can tell
+/// "needs manual resolution" apart from "operation could not run".
+pub const INTEGRATION_ERROR: &str = "error";
 
 /// Resolve a depends_on hint (full id or unique prefix) to a todo row.
+///
+/// D1.1: only forward prefix matching (`todo.id` starts with the hint) is
+/// allowed. The old reverse match (`hint` starts with `todo.id[..8]`) let a
+/// long hint collide with unrelated todos sharing an 8-char prefix, yielding
+/// ambiguous matches and silently stalling downstream work.
 pub fn resolve_todo_dependency<'a>(dep_hint: &str, todos: &'a [KoiTodo]) -> Option<&'a KoiTodo> {
     let hint = dep_hint.trim();
     if hint.is_empty() {
@@ -19,10 +28,7 @@ pub fn resolve_todo_dependency<'a>(dep_hint: &str, todos: &'a [KoiTodo]) -> Opti
     if let Some(exact) = todos.iter().find(|t| t.id == hint) {
         return Some(exact);
     }
-    let matches: Vec<_> = todos
-        .iter()
-        .filter(|t| t.id.starts_with(hint) || hint.starts_with(&t.id[..8.min(t.id.len())]))
-        .collect();
+    let matches: Vec<_> = todos.iter().filter(|t| t.id.starts_with(hint)).collect();
     if matches.len() == 1 {
         Some(matches[0])
     } else {

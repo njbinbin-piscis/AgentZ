@@ -1940,20 +1940,28 @@ pub async fn merge_branches(
     let results = git::merge_koi_branches(&dir, caller.cancel.clone(), only_branch).await?;
 
     for result in &results {
+        // D3.3: keep Error distinct from Conflict so integration_status is
+        // semantically accurate (error = operation failed, conflict = needs
+        // manual resolution). Both still block downstream via != merged.
         let status = match &result.outcome {
             MergeOutcome::Merged => piscis_core::integration::INTEGRATION_MERGED,
-            MergeOutcome::Conflict { .. } | MergeOutcome::Error { .. } => {
-                piscis_core::integration::INTEGRATION_CONFLICT
-            }
+            MergeOutcome::Conflict { .. } => piscis_core::integration::INTEGRATION_CONFLICT,
+            MergeOutcome::Error { .. } => piscis_core::integration::INTEGRATION_ERROR,
         };
         let pool_id = session.id.clone();
         let branch = result.branch.clone();
         let status = status.to_string();
-        let _ = store
+        if let Err(e) = store
             .write(move |db| {
                 db.set_koi_todo_integration_status_by_branch(&pool_id, &branch, &status)
             })
-            .await;
+            .await
+        {
+            tracing::warn!(
+                target: "pool::services",
+                "failed to persist integration_status for branch merge: {e}"
+            );
+        }
     }
 
     let rendered: Vec<String> = results

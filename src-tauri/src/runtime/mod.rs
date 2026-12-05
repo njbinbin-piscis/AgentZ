@@ -17,6 +17,7 @@ pub mod durable_stream;
 pub mod event_replay;
 pub mod heartbeat;
 pub mod journal_hooks;
+pub mod botz_worktree;
 pub mod koi;
 pub mod os_lock;
 pub mod owner_lease;

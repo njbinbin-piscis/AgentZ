@@ -104,6 +104,7 @@ pub async fn auto_extract_memories(
                         kind: Some(kind.to_string()),
                         evidence_session_id: Some(session_id.clone()),
                         evidence_tool_use_id: None,
+                        ..Default::default()
                     };
                     let _ = db.save_memory_structured(
                         content,

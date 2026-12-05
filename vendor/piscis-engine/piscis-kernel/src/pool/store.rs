@@ -4,8 +4,9 @@
 //! `PoolStore` so the lock noise stays in one place and so a future
 //! "fake" or "in-memory" store can stand in for tests.
 
+use super::git::WorktreeOptions;
 use crate::store::Database;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
 /// Shared handle to the database that pool services mutate.
@@ -16,11 +17,36 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct PoolStore {
     db: Arc<Mutex<Database>>,
+    worktree: Arc<RwLock<WorktreeOptions>>,
 }
 
 impl PoolStore {
     pub fn new(db: Arc<Mutex<Database>>) -> Self {
-        Self { db }
+        Self {
+            db,
+            worktree: Arc::new(RwLock::new(super::git::default_worktree_options())),
+        }
+    }
+
+    /// Choose worktree behaviour for every clone of this store.
+    pub fn with_worktree_options(self, options: WorktreeOptions) -> Self {
+        self.set_worktree_options(options);
+        self
+    }
+
+    /// Replace worktree behaviour at runtime (shared by all clones).
+    pub fn set_worktree_options(&self, options: WorktreeOptions) {
+        if let Ok(mut w) = self.worktree.write() {
+            *w = options;
+        }
+    }
+
+    /// Current worktree behaviour.
+    pub fn worktree_options(&self) -> WorktreeOptions {
+        self.worktree
+            .read()
+            .map(|w| w.clone())
+            .unwrap_or_default()
     }
 
     /// Expose the inner handle for call sites that need to pass it to

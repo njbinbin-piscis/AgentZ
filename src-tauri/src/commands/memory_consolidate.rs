@@ -151,6 +151,7 @@ pub async fn for_session(
                 kind: Some("fact".to_string()),
                 evidence_session_id: Some(session_id.to_string()),
                 evidence_tool_use_id: None,
+                ..Default::default()
             },
         );
     }

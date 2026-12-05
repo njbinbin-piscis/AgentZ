@@ -41,6 +41,7 @@ use piscis_core::models::{KoiDefinition, KoiTodo, PoolMessage, PoolSession};
 use serde_json::{json, Value};
 
 use super::git;
+pub use super::git::{WorktreeLifetime, WorktreeOptions};
 use super::store::PoolStore;
 
 /// Default per-task timeout when no Koi-, pool-, or settings-level
@@ -254,8 +255,42 @@ async fn execute_todo_turn_inner(
 ) -> anyhow::Result<KoiExecResult> {
     let canonical_pool_id = pool_session.as_ref().map(|p| p.id.clone());
 
-    let mut workspace =
-        maybe_setup_worktree(store, cfg, canonical_pool_id.as_deref(), &koi, &todo).await;
+    let wt_opts = store.worktree_options();
+    let mut lease: Option<git::WorktreeLease> = None;
+    match maybe_setup_worktree(store, cfg, &wt_opts, canonical_pool_id.as_deref(), &koi, &todo)
+        .await
+    {
+        TurnWorktree::Ready(l) => lease = Some(l),
+        TurnWorktree::NotApplicable => {}
+        TurnWorktree::Failed(reason) => {
+            if !wt_opts.allow_fallback {
+                let text = format!(
+                    "Isolated workspace unavailable for \"{}\": {reason}. The todo is blocked; fix the repository and resume it.",
+                    todo.title
+                );
+                block_for_isolation_failure(store, sink.as_ref(), &koi, &todo, canonical_pool_id.as_deref(), &text)
+                    .await;
+                return Ok(KoiExecResult {
+                    success: false,
+                    reply: text,
+                    result_message_id: None,
+                    exit_kind: KoiTurnExit::Crashed,
+                });
+            }
+            tracing::warn!(target: "pool::coordinator", todo_id = %todo.id, "worktree unavailable, running in the project directory: {reason}");
+            notify_isolation_fallback(store, sink.as_ref(), &koi, &todo, canonical_pool_id.as_deref(), &reason)
+                .await;
+        }
+    }
+    let mut workspace = lease.as_ref().map(|l| l.path.clone());
+    if let Some(l) = lease.as_ref() {
+        let todo_id = todo.id.clone();
+        let path = l.path.to_string_lossy().to_string();
+        let base_sha = l.base_sha.clone();
+        let _ = store
+            .write(move |db| db.record_todo_worktree(&todo_id, &path, base_sha.as_deref()))
+            .await;
+    }
     // When worktrees are disabled or git worktree setup fails (e.g. no
     // `.git` yet), run inside the pool's project directory instead of
     // leaving workspace unset — the desktop runtime would otherwise fall
@@ -325,7 +360,10 @@ async fn execute_todo_turn_inner(
         ),
     };
 
-    let result_msg_id = record_turn_outcome(
+    // D4.5: cleanup must run even when record_turn_outcome fails, otherwise a
+    // stale worktree keeps holding the koi/* branch and blocks future checkout
+    // / merge. Capture the result, always clean up, then propagate the error.
+    let outcome_result = record_turn_outcome(
         store,
         sink.as_ref(),
         canonical_pool_id.as_deref(),
@@ -336,13 +374,22 @@ async fn execute_todo_turn_inner(
         &raw_reply,
         cfg.max_auto_retries,
     )
-    .await?;
+    .await;
 
-    if cfg.use_worktrees {
-        if let Some(wt) = workspace.as_ref() {
-            git::cleanup_worktree(wt, &koi.name, &task);
+    // Only a worktree this turn was given is ever committed or removed. When the turn
+    // fell back to the project directory there is no lease, and committing "everything"
+    // there would sweep the user's own uncommitted work into a commit.
+    if let Some(l) = lease.as_ref() {
+        match wt_opts.lifetime {
+            git::WorktreeLifetime::PerTurn => git::cleanup_worktree(&l.path, &koi.name, &task),
+            git::WorktreeLifetime::PerTodo => {
+                let preview: String = task.chars().take(72).collect();
+                git::commit_worktree(&l.path, &format!("koi/{}: {}", koi.name, preview));
+            }
         }
     }
+
+    let result_msg_id = outcome_result?;
 
     Ok(KoiExecResult {
         success,
@@ -485,25 +532,154 @@ async fn announce_claim(
     Ok(())
 }
 
+/// What the worktree step produced for one turn.
+enum TurnWorktree {
+    /// Worktrees are off, the pool has no project directory, or it is not a git repository.
+    NotApplicable,
+    Ready(git::WorktreeLease),
+    Failed(String),
+}
+
 async fn maybe_setup_worktree(
     store: &PoolStore,
     cfg: &CoordinatorConfig,
+    opts: &git::WorktreeOptions,
     pool_id: Option<&str>,
     koi: &KoiDefinition,
     todo: &KoiTodo,
-) -> Option<PathBuf> {
+) -> TurnWorktree {
     if !cfg.use_worktrees {
-        return None;
+        return TurnWorktree::NotApplicable;
     }
-    let psid = pool_id?.to_string();
-    let project_dir = store
+    let Some(psid) = pool_id.map(str::to_string) else {
+        return TurnWorktree::NotApplicable;
+    };
+    let Some(project_dir) = store
         .read(move |db| db.get_pool_session(&psid))
         .await
         .ok()
         .flatten()
-        .and_then(|s| s.project_dir)?;
+        .and_then(|s| s.project_dir)
+    else {
+        return TurnWorktree::NotApplicable;
+    };
+    let todo_id = todo.id.clone();
+    let base_ref = store
+        .read(move |db| db.get_todo_worktree(&todo_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|w| w.base_ref);
     let dir = PathBuf::from(&project_dir);
-    git::setup_worktree(&dir, &koi.name, &todo.id)
+    match git::ensure_todo_worktree(&dir, &koi.name, &todo.id, opts.resolved_root(&dir).as_deref(), base_ref.as_deref()) {
+        Ok(lease) => TurnWorktree::Ready(lease),
+        Err(git::WorktreeError::NotARepo | git::WorktreeError::NoCommits) => TurnWorktree::NotApplicable,
+        Err(git::WorktreeError::Failed(m)) => TurnWorktree::Failed(m),
+    }
+}
+
+async fn post_pool_notice(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    koi: &KoiDefinition,
+    todo: &KoiTodo,
+    pool_id: Option<&str>,
+    text: String,
+    event: &'static str,
+) {
+    let Some(psid) = pool_id.map(str::to_string) else {
+        return;
+    };
+    let koi_id = koi.id.clone();
+    let todo_id = todo.id.clone();
+    let psid_for_event = psid.clone();
+    if let Ok(msg) = store
+        .write(move |db| {
+            db.insert_pool_message_ext(&psid, &koi_id, &text, event, "{}", Some(&todo_id), None, Some(event))
+        })
+        .await
+    {
+        sink.emit_pool(&PoolEvent::MessageAppended {
+            pool_id: psid_for_event,
+            message: (&msg).into(),
+        });
+    }
+}
+
+async fn notify_isolation_fallback(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    koi: &KoiDefinition,
+    todo: &KoiTodo,
+    pool_id: Option<&str>,
+    reason: &str,
+) {
+    let text = format!(
+        "{} is working in the project directory for \"{}\" because an isolated worktree could not be created: {reason}",
+        koi.name, todo.title
+    );
+    post_pool_notice(store, sink, koi, todo, pool_id, text, "worktree_fallback").await;
+}
+
+async fn block_for_isolation_failure(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    koi: &KoiDefinition,
+    todo: &KoiTodo,
+    pool_id: Option<&str>,
+    text: &str,
+) {
+    let todo_id = todo.id.clone();
+    let reason = text.to_string();
+    let _ = store
+        .write(move |db| db.block_koi_todo(&todo_id, &reason))
+        .await;
+    let todo_id = todo.id.clone();
+    if let Ok(Some(refreshed)) = store.read(move |db| db.get_koi_todo(&todo_id)).await {
+        sink.emit_pool(&PoolEvent::TodoChanged {
+            pool_id: pool_id.map(String::from).unwrap_or_default(),
+            action: TodoChangeAction::Blocked,
+            todo: (&refreshed).into(),
+        });
+    }
+    post_pool_notice(store, sink, koi, todo, pool_id, text.to_string(), "worktree_blocked").await;
+}
+
+/// Remove the worktree a todo kept (see [`git::WorktreeLifetime::PerTodo`]) and forget its
+/// path. The branch stays unless `delete_branch` is set (discarded work).
+/// Hosts call this after a merge or a discard; it is a no-op when no worktree was recorded.
+pub async fn release_todo_worktree(
+    store: &PoolStore,
+    todo_id: &str,
+    delete_branch: bool,
+) -> anyhow::Result<()> {
+    let id = todo_id.to_string();
+    let (rec, todo, project_dir) = store
+        .read(move |db| {
+            let rec = db.get_todo_worktree(&id)?;
+            let todo = db.get_koi_todo(&id)?;
+            let project_dir = match todo.as_ref().and_then(|t| t.pool_session_id.clone()) {
+                Some(p) => db.get_pool_session(&p)?.and_then(|s| s.project_dir),
+                None => None,
+            };
+            Ok((rec, todo, project_dir))
+        })
+        .await?;
+    if let Some(path) = rec.and_then(|r| r.worktree_path) {
+        git::remove_todo_worktree(std::path::Path::new(&path))
+            .map_err(|e| anyhow::anyhow!("cannot remove worktree {path}: {e}"))?;
+    }
+    if delete_branch {
+        if let (Some(dir), Some(branch)) = (
+            project_dir,
+            todo.and_then(|t| t.git_branch).filter(|b| !b.trim().is_empty()),
+        ) {
+            git::delete_todo_branch(std::path::Path::new(&dir), &branch, true)
+                .map_err(|e| anyhow::anyhow!("cannot delete branch {branch}: {e}"))?;
+        }
+    }
+    let id = todo_id.to_string();
+    store.write(move |db| db.clear_todo_worktree_path(&id)).await
 }
 
 fn render_execute_prompt(koi: &KoiDefinition, todo: &KoiTodo, project_dir: Option<&str>) -> String {
@@ -1400,6 +1576,31 @@ pub async fn activate_pending_todos(
     let mut activated = 0u32;
     for todo in pending {
         if !piscis_core::integration::is_todo_dependency_satisfied(todo, &todos) {
+            // D1.2: a depends_on hint that resolves to no existing todo is a
+            // permanent dead-end, not a transient wait. Surface it as blocked
+            // with a reason instead of silently skipping forever.
+            let unresolved = todo
+                .depends_on
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|hint| {
+                    piscis_core::integration::resolve_todo_dependency(hint, &todos).is_none()
+                });
+            if unresolved {
+                let tid = todo.id.clone();
+                let reason = format!(
+                    "depends_on '{}' does not match any todo; fix or clear the dependency",
+                    todo.depends_on.as_deref().unwrap_or("")
+                );
+                let _ = store
+                    .write(move |db| db.block_koi_todo(&tid, &reason))
+                    .await;
+                tracing::warn!(
+                    target: "pool::coordinator",
+                    "todo {} blocked: unresolved dependency", todo.id
+                );
+            }
             continue;
         }
         let owner_id = todo.owner_id.clone();
