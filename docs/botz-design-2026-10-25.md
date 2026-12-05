@@ -119,3 +119,13 @@ Each phase is usable and releasable on its own.
 | Open PR | Done | `botz_open_pr` runs `gh pr create` and returns the PR URL |
 | Atomic claiming | Existing kernel feature | Provided by `pool_org(action="claim_todo")`; no new `pool_todo_claim` command |
 | Bot view | Done | `BotHomePage.tsx`, `BotPicker.tsx`, `BotRoutineRunner.tsx`; profiles via `botz_get_bot` / `botz_save_bot` (no `bot_threads` table) |
+
+### 8.1 Worktree lifecycle and collaboration upgrade (2026-12-06, 1.0.83 to 1.0.85)
+
+Shipped, with engine tags `v0.8.84` to `v0.8.88`:
+
+- One reusable worktree per todo (`PerTodo`), under `.agentz-worktrees/botz` inside the project and excluded from `git status`; a todo that cannot be isolated is blocked instead of writing into the user's checkout (1.0.83).
+- Attempt ledger, member questions with answer cards, follow-up attempts, circuit breaker after three crashes or timeouts, optional stale-base guard (1.0.84).
+- `.agentz.yaml` `botz:` section with shared directories, copied files and approved setup/archive scripts, and a Worktrees panel listing unmerged branches with explicit Merge and Discard (1.0.85).
+
+Verification status: covered by engine tests (`pool_worktree`, `pool_attempts`, `pool::setup`) and AgentZ unit tests. A real two-member room run with live models (parallel todos, reject and re-run, merge, discard) was NOT performed; the `.agentz.yaml` setup script path was only tested up to the approval logic, not by launching a script from the app. The other hosts of the engine (openpiscis, agent-workbench) were not compiled.
