@@ -5,6 +5,18 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.85] - 2026-12-06
+
+### Added
+
+- **Project worktree setup.** A `botz:` section in `<project>/.agentz.yaml` lists `shared_dirs` (git-ignored directories such as `node_modules`, linked into each member worktree with a symlink or junction), `copy_files` (git-ignored files such as `.env`, copied) and optional `setup` and `archive` scripts. Absolute paths, `..`, paths inside `.git` and tracked files are refused.
+- **Scripts need your approval.** The `setup` script runs once in a new worktree and `archive` runs before a kept worktree is removed, but only after you approve the exact text in the room's Worktrees panel. Editing a script revokes the approval. Approvals are stored in the app's own configuration, not in the project, so a member cannot approve its own script. A failing or unapproved setup removes the new worktree, blocks the todo with the reason and does not start the member.
+- **Worktrees panel in the room.** Lists the setup (with the Approve button) and every branch that still holds unmerged work: commit count, last activity and subject, workspace size. Merge and Discard are explicit actions; nothing is deleted automatically.
+- Engine `v0.8.88`.
+
+### Changed
+
+- Removing a worktree detaches shared-directory links first, so the project's own `node_modules` can never be deleted through a worktree.
 ## [1.0.84] - 2026-12-06
 
 ### Added

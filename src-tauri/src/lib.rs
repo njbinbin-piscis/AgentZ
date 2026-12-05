@@ -91,6 +91,9 @@ pub fn run() {
             commands::project_scope::install_main_lifecycle(app.handle())?;
             init_logging(app.handle());
             runtime::botz_worktree::configure();
+            if let Ok(dir) = commands::data_scope::resolve_global_config_dir(app.handle()) {
+                runtime::botz_worktree::install_hooks(dir.join("botz").join("script-approvals.json"));
+            }
             let previous_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 tracing::error!(panic = %info, backtrace = %std::backtrace::Backtrace::force_capture(), "Rust panic");
@@ -257,6 +260,11 @@ pub fn run() {
             commands::botz::botz_answer_question,
             commands::botz::botz_message_member,
             commands::botz::botz_discard_todo_workspace,
+            commands::botz::botz_worktree_setup,
+            commands::botz::botz_approve_worktree_scripts,
+            commands::botz::botz_pending_branches,
+            commands::botz::botz_discard_pending_branch,
+            commands::botz::botz_merge_pending_branch,
             commands::agent_task::agent_task_open_pr,
             // Embedded browser panel (CDP via chromiumoxide)
             commands::browser::browser_navigate,

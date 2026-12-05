@@ -21,7 +21,7 @@ fn tokio_git_command() -> tokio::process::Command {
     cmd
 }
 
-fn std_git_command() -> std::process::Command {
+pub(super) fn std_git_command() -> std::process::Command {
     let mut cmd = std_command("git");
     cmd.args(UNQUOTED_PATHS);
     cmd
@@ -380,7 +380,7 @@ pub fn default_worktree_root(project_dir: &Path) -> std::path::PathBuf {
         .join(DEFAULT_WORKTREE_DIR)
 }
 
-fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = std_git_command()
         .args(args)
         .current_dir(dir)
@@ -414,7 +414,7 @@ fn norm_path(p: &str) -> String {
 }
 
 /// `(path, branch)` of every worktree registered with the repository.
-fn registered_worktrees(repo: &Path) -> Vec<(String, Option<String>)> {
+pub(super) fn registered_worktrees(repo: &Path) -> Vec<(String, Option<String>)> {
     let Ok(text) = git_text(repo, &["worktree", "list", "--porcelain"]) else {
         return Vec::new();
     };

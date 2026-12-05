@@ -282,6 +282,44 @@ async fn execute_todo_turn_inner(
                 .await;
         }
     }
+    if let (Some(l), Some(hooks), Some(dir)) = (
+        lease.as_ref().filter(|l| !l.reused),
+        super::setup::worktree_hooks(),
+        pool_session.as_ref().and_then(|p| p.project_dir.clone()).filter(|d| !d.trim().is_empty()),
+    ) {
+        let project = PathBuf::from(&dir);
+        let setup = hooks.setup(&project);
+        let (worktree, wt_project) = (l.path.clone(), project.clone());
+        let report = tokio::task::spawn_blocking(move || super::setup::apply_worktree_setup(&wt_project, &worktree, &setup))
+            .await
+            .unwrap_or_default();
+        for (name, why) in &report.skipped {
+            tracing::warn!(target: "pool::coordinator", todo_id = %todo.id, "worktree setup skipped {name}: {why}");
+        }
+        let ctx = super::setup::WorktreeHookContext {
+            project_dir: project,
+            worktree: l.path.clone(),
+            branch: l.branch.clone(),
+            member: koi.name.clone(),
+            todo_id: todo.id.clone(),
+        };
+        if let Err(reason) = hooks.after_create(&ctx).await {
+            // A half-prepared worktree is worse than none: drop it (the branch stays) and block.
+            let _ = git::remove_todo_worktree(&l.path);
+            let text = format!(
+                "Worktree setup failed for \"{}\": {reason}. The todo is blocked; fix the setup script and resume it.",
+                todo.title
+            );
+            block_with_notice(store, sink.as_ref(), &koi, &todo, canonical_pool_id.as_deref(), &text, "worktree_setup_failed")
+                .await;
+            return Ok(KoiExecResult {
+                success: false,
+                reply: text,
+                result_message_id: None,
+                exit_kind: KoiTurnExit::Crashed,
+            });
+        }
+    }
     let mut workspace = lease.as_ref().map(|l| l.path.clone());
     if let Some(l) = lease.as_ref() {
         let todo_id = todo.id.clone();
@@ -816,6 +854,23 @@ pub async fn release_todo_worktree(
         })
         .await?;
     if let Some(path) = rec.and_then(|r| r.worktree_path) {
+        // Shared-directory links must go first: deleting through one would erase the
+        // primary checkout's copy.
+        if let Some(hooks) = super::setup::worktree_hooks() {
+            let wt = PathBuf::from(&path);
+            let project = project_dir.as_deref().map(PathBuf::from).unwrap_or_default();
+            let setup = hooks.setup(&project);
+            super::setup::detach_shared_dirs(&wt, &setup);
+            hooks
+                .before_remove(&super::setup::WorktreeHookContext {
+                    project_dir: project,
+                    worktree: wt,
+                    branch: todo.as_ref().and_then(|t| t.git_branch.clone()).unwrap_or_default(),
+                    member: todo.as_ref().and_then(|t| t.claimed_by.clone()).unwrap_or_default(),
+                    todo_id: todo_id.to_string(),
+                })
+                .await;
+        }
         git::remove_todo_worktree(std::path::Path::new(&path))
             .map_err(|e| anyhow::anyhow!("cannot remove worktree {path}: {e}"))?;
     }

@@ -159,6 +159,45 @@ export function botzReviewTodo(
   return invoke<ReviewOutcome>("botz_review_todo", { projectDir, todoId, approve, feedback: feedback ?? null });
 }
 
+export interface WorktreeSetupView {
+  config: { shared_dirs: string[]; copy_files: string[]; setup: string | null; archive: string | null };
+  digest: string | null;
+  approved: boolean;
+  error: string | null;
+}
+
+/** What `.agentz.yaml` asks of member worktrees and whether its scripts are approved. */
+export function botzWorktreeSetup(projectDir: string): Promise<WorktreeSetupView> {
+  return invoke<WorktreeSetupView>("botz_worktree_setup", { projectDir });
+}
+
+/** Approve the scripts the user was shown (bound to their digest). */
+export function botzApproveWorktreeScripts(projectDir: string, digest: string): Promise<void> {
+  return invoke<void>("botz_approve_worktree_scripts", { projectDir, digest });
+}
+
+export interface PendingBranch {
+  branch: string;
+  ahead: number;
+  last_commit_at: string | null;
+  last_subject: string | null;
+  worktree: string | null;
+  worktree_bytes: number | null;
+}
+
+/** Unmerged member branches and their kept worktrees. Nothing is deleted automatically. */
+export function botzPendingBranches(projectDir: string): Promise<PendingBranch[]> {
+  return invoke<PendingBranch[]>("botz_pending_branches", { projectDir });
+}
+
+export function botzDiscardPendingBranch(projectDir: string, branch: string): Promise<void> {
+  return invoke<void>("botz_discard_pending_branch", { projectDir, branch });
+}
+
+export function botzMergePendingBranch(projectDir: string, branch: string): Promise<ReviewOutcome> {
+  return invoke<ReviewOutcome>("botz_merge_pending_branch", { projectDir, branch });
+}
+
 // ── Bot profiles ────────────────────────────────────────────────────────
 
 export interface BotRoutine {

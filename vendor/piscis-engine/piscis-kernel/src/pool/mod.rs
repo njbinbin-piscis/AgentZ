@@ -58,6 +58,7 @@ pub mod git;
 pub mod metadata;
 pub mod model;
 pub mod services;
+pub mod setup;
 pub mod store;
 pub mod subagent;
 

@@ -792,6 +792,100 @@ pub async fn botz_discard_todo_workspace(
 }
 
 #[derive(Debug, Serialize)]
+pub struct WorktreeSetupView {
+    pub config: crate::runtime::botz_worktree::ProjectWorktreeConfig,
+    pub digest: Option<String>,
+    pub approved: bool,
+    pub error: Option<String>,
+}
+
+/// What `.agentz.yaml` asks for and whether its scripts are approved.
+#[tauri::command]
+pub async fn botz_worktree_setup(project_dir: String) -> Result<WorktreeSetupView, String> {
+    use crate::runtime::botz_worktree as wt;
+    let dir = PathBuf::from(&project_dir);
+    Ok(match wt::load_config(&dir) {
+        Ok(config) => {
+            let digest = config.scripts_digest();
+            let approved = digest.as_deref().is_some_and(|d| wt::scripts_approved(&dir, d));
+            WorktreeSetupView { config, digest, approved, error: None }
+        }
+        Err(e) => WorktreeSetupView { config: Default::default(), digest: None, approved: false, error: Some(e) },
+    })
+}
+
+/// Approve the setup and archive scripts the user was shown (bound to their digest).
+#[tauri::command]
+pub async fn botz_approve_worktree_scripts(project_dir: String, digest: String) -> Result<(), String> {
+    crate::runtime::botz_worktree::approve_scripts(Path::new(&project_dir), &digest)
+}
+
+/// Unmerged `koi/*` branches and their kept worktrees. Nothing here is deleted automatically.
+#[tauri::command]
+pub async fn botz_pending_branches(
+    project_dir: String,
+) -> Result<Vec<crate::runtime::botz_worktree::PendingBranch>, String> {
+    tokio::task::spawn_blocking(move || crate::runtime::botz_worktree::pending_branches(Path::new(&project_dir)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn branch_is_running(app: &AppHandle, project_dir: &str, branch: &str) -> Result<bool, String> {
+    let (db, _s) = open_project_kernel_state(app, project_dir)?;
+    let guard = db.lock().await;
+    let todos = guard.list_koi_todos(None).map_err(|e| e.to_string())?;
+    Ok(todos.iter().any(|t| t.git_branch.as_deref() == Some(branch) && t.status == "in_progress"))
+}
+
+/// Delete a pending branch and its worktree, on the user's request.
+#[tauri::command]
+pub async fn botz_discard_pending_branch(
+    app: AppHandle,
+    project_dir: String,
+    branch: String,
+) -> Result<(), String> {
+    if branch_is_running(&app, &project_dir, &branch).await? {
+        return Err("a member is working on this branch; stop it first".into());
+    }
+    let dir = project_dir.clone();
+    tokio::task::spawn_blocking(move || crate::runtime::botz_worktree::discard_branch(Path::new(&dir), &branch))
+        .await
+        .map_err(|e| e.to_string())??;
+    emit_board_changed(&app);
+    Ok(())
+}
+
+/// Merge a pending branch into the room's checked-out branch, then clean it up.
+#[tauri::command]
+pub async fn botz_merge_pending_branch(
+    app: AppHandle,
+    project_dir: String,
+    branch: String,
+) -> Result<ReviewOutcome, String> {
+    if !branch.starts_with("koi/") {
+        return Err("only koi/* branches can be merged here".into());
+    }
+    if branch_is_running(&app, &project_dir, &branch).await? {
+        return Err("a member is working on this branch; stop it first".into());
+    }
+    let root = crate::runtime::botz_worktree::root_for(Path::new(&project_dir));
+    let result = piscis_kernel::pool::git::merge_koi_branch_into(Path::new(&project_dir), &branch, None, Some(&root), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    match result.outcome {
+        MergeOutcome::Merged => {
+            let (dir, b) = (project_dir.clone(), branch.clone());
+            tokio::task::spawn_blocking(move || crate::runtime::botz_worktree::discard_branch(Path::new(&dir), &b))
+                .await
+                .map_err(|e| e.to_string())??;
+            emit_board_changed(&app);
+            Ok(ReviewOutcome { status: "merged".into(), merged: true, message: format!("{branch} merged") })
+        }
+        MergeOutcome::Conflict { message } => Ok(ReviewOutcome { status: "conflict".into(), merged: false, message }),
+        MergeOutcome::Error { message } => Err(message),
+    }
+}
+#[derive(Debug, Serialize)]
 pub struct ReviewOutcome {
     pub status: String,
     pub merged: bool,

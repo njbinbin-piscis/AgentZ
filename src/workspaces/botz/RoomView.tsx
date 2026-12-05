@@ -38,6 +38,7 @@ import Avatar from "./Avatar";
 import BotPicker from "./BotPicker";
 import ReviewPanel from "./ReviewPanel";
 import TodoAttempts from "./TodoAttempts";
+import WorktreePanel from "./WorktreePanel";
 import { activityFromEvent, parentOf, unreadFor, deskGrid, koiIdFromSession, koiTaskSessionId, type Activity } from "./activity";
 
 const COORDINATOR = "__coordinator__";
@@ -324,6 +325,7 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showBoard, setShowBoard] = useState(true);
+  const [showWorktrees, setShowWorktrees] = useState(false);
   const layoutKey = `botz-layout-${room.id}`;
   const [boardHeight, setBoardHeight] = useState(220);
   const [drawerWidth, setDrawerWidth] = useState(420);
@@ -805,11 +807,15 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
             >
               {t("botz.tabObserve")}
             </button>
+            <button type="button" className={showWorktrees ? "active" : ""} onClick={() => setShowWorktrees((v) => !v)}>
+              {t("botz.worktrees", { defaultValue: "Worktrees" })}
+            </button>
             <button type="button" className={showBoard ? "active" : ""} onClick={() => setShowBoard((v) => !v)}>
               {t("botz.board")}
             </button>
           </span>
         </div>
+        {showWorktrees && <WorktreePanel projectDir={room.dir} refreshKey={todos.reduce((n, x) => n + x.status.length + (x.git_branch ? 1 : 0), todos.length)} />}
         {error && (
           <div className="botz-error" onClick={() => setError(null)}>
             {error}

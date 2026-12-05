@@ -261,3 +261,85 @@ async fn fallback_runs_in_the_project_and_never_commits_the_users_changes() {
     assert_eq!(git(&f.proj, &["rev-list", "--count", "HEAD"]), "1", "no commit was made");
     assert!(git(&f.proj, &["status", "--porcelain"]).contains("mine.txt"));
 }
+
+struct TestHooks {
+    log: StdMutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl piscis_kernel::pool::setup::WorktreeHooks for TestHooks {
+    fn setup(&self, _project_dir: &Path) -> piscis_kernel::pool::setup::WorktreeSetup {
+        piscis_kernel::pool::setup::WorktreeSetup {
+            shared_dirs: vec!["node_modules".into()],
+            copy_files: vec![".env".into()],
+        }
+    }
+    async fn after_create(&self, ctx: &piscis_kernel::pool::setup::WorktreeHookContext) -> Result<(), String> {
+        self.log.lock().unwrap().push(format!("create {}", ctx.todo_id));
+        if ctx.project_dir.join("FAIL_SETUP").exists() {
+            return Err("install failed".into());
+        }
+        Ok(())
+    }
+    async fn before_remove(&self, ctx: &piscis_kernel::pool::setup::WorktreeHookContext) {
+        self.log.lock().unwrap().push(format!("remove {}", ctx.todo_id));
+    }
+}
+
+#[tokio::test]
+async fn setup_hooks_link_shared_dirs_block_on_failure_and_detach_before_removal() {
+    if !git_ok() {
+        return;
+    }
+    let hooks = Arc::new(TestHooks { log: StdMutex::new(Vec::new()) });
+    piscis_kernel::pool::setup::set_worktree_hooks(Some(hooks.clone()));
+
+    // Success path: dependencies are linked, env copied, and removal leaves the primary intact.
+    let f = fixture().await;
+    std::fs::write(f.proj.join(".git/info/exclude"), "node_modules\n.env\n").unwrap();
+    std::fs::create_dir_all(f.proj.join("node_modules/pkg")).unwrap();
+    std::fs::write(f.proj.join("node_modules/pkg/index.js"), "x").unwrap();
+    std::fs::write(f.proj.join(".env"), "K=1").unwrap();
+    let root = f._tmp.path().join("wt-root");
+    f.store.set_worktree_options(WorktreeOptions {
+        lifetime: WorktreeLifetime::PerTodo,
+        root: Some(root),
+        allow_fallback: false,
+        ..Default::default()
+    });
+    f.run_turn().await;
+    let wt = f.workspace_of(0);
+    assert!(wt.join("node_modules/pkg/index.js").exists(), "shared dir reachable");
+    assert_eq!(std::fs::read_to_string(wt.join(".env")).unwrap(), "K=1");
+    f.run_turn().await;
+    assert_eq!(
+        hooks.log.lock().unwrap().iter().filter(|l| l.starts_with(&format!("create {}", f.todo_id))).count(),
+        1,
+        "after_create runs once per worktree, not per turn"
+    );
+    release_todo_worktree(&f.store, &f.todo_id, false).await.unwrap();
+    assert!(!wt.exists());
+    assert!(f.proj.join("node_modules/pkg/index.js").exists(), "primary checkout untouched");
+    assert!(hooks.log.lock().unwrap().iter().any(|l| l == &format!("remove {}", f.todo_id)));
+
+    // Failure path: the worktree is removed, the todo blocked, the turn never runs the model.
+    let g = fixture().await;
+    std::fs::write(g.proj.join("FAIL_SETUP"), "").unwrap();
+    g.store.set_worktree_options(WorktreeOptions {
+        lifetime: WorktreeLifetime::PerTodo,
+        root: Some(g._tmp.path().join("wt-root")),
+        allow_fallback: false,
+        ..Default::default()
+    });
+    let res = g.run_turn().await;
+    assert!(!res.success);
+    assert!(res.reply.contains("install failed"), "{}", res.reply);
+    assert!(g.requests.lock().unwrap().is_empty());
+    let id = g.todo_id.clone();
+    let todo = g.store.read(move |db| db.get_koi_todo(&id)).await.unwrap().unwrap();
+    assert_eq!(todo.status, "blocked");
+    assert!(!g._tmp.path().join("wt-root").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false)
+        || git(&g.proj, &["worktree", "list"]).lines().count() == 1);
+
+    piscis_kernel::pool::setup::set_worktree_hooks(None);
+}
