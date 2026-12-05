@@ -252,6 +252,10 @@ pub struct WorktreeOptions {
     /// When a worktree cannot be created, run in the project directory anyway (`true`, the
     /// original behaviour) or block the todo with the reason (`false`).
     pub allow_fallback: bool,
+    /// Refuse to start a turn when the project has moved this many commits past the commit the
+    /// todo's branch was created from. Below the threshold the member is told what changed.
+    /// `None` (default) disables the check.
+    pub stale_base_threshold: Option<u32>,
 }
 
 impl Default for WorktreeOptions {
@@ -260,6 +264,7 @@ impl Default for WorktreeOptions {
             lifetime: WorktreeLifetime::PerTurn,
             root: None,
             allow_fallback: true,
+            stale_base_threshold: None,
         }
     }
 }
@@ -297,6 +302,22 @@ pub fn default_worktree_options() -> WorktreeOptions {
         .and_then(|w| w.clone())
         .unwrap_or_default()
 }
+/// How far the project's checked-out branch has moved past `base_sha`: the number of new commits
+/// and the subjects of the newest few. `None` when git cannot tell (unknown commit, no repo).
+pub fn commits_behind(project_dir: &Path, base_sha: &str) -> Option<(u32, Vec<String>)> {
+    let range = format!("{base_sha}..HEAD");
+    let count = git_text(project_dir, &["rev-list", "--count", &range]).ok()?;
+    let count: u32 = count.trim().parse().ok()?;
+    let subjects = if count == 0 {
+        Vec::new()
+    } else {
+        git_text(project_dir, &["log", "--format=%s", "-n", "5", &range])
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    Some((count, subjects))
+}
+
 /// Why a todo worktree could not be provided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeError {
@@ -960,6 +981,24 @@ mod tests {
         let proj = std::path::Path::new("/p/proj");
         assert_eq!(opts.resolved_root(proj), Some(proj.join(".agentz/worktrees")));
         assert_eq!(super::WorktreeOptions::default().resolved_root(proj), None);
+    }
+
+    #[test]
+    fn commits_behind_counts_and_names_new_commits() {
+        if !git_available() {
+            return;
+        }
+        let (_tmp, proj) = temp_repo();
+        let base = super::git_text(&proj, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(super::commits_behind(&proj, &base), Some((0, Vec::new())));
+        std::fs::write(proj.join("a.txt"), "two\n").unwrap();
+        git(&proj, &["commit", "-qam", "second change"]);
+        std::fs::write(proj.join("a.txt"), "three\n").unwrap();
+        git(&proj, &["commit", "-qam", "third change"]);
+        let (n, subjects) = super::commits_behind(&proj, &base).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(subjects, vec!["third change".to_string(), "second change".to_string()]);
+        assert!(super::commits_behind(&proj, "deadbeef").is_none());
     }
 
     #[test]

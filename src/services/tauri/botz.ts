@@ -81,6 +81,48 @@ export function botzTodoDiff(projectDir: string, todoId: string): Promise<TodoDi
   return invoke<TodoDiff>("botz_todo_diff", { projectDir, todoId });
 }
 
+export interface TodoAttempt {
+  id: string;
+  todo_id: string;
+  member: string;
+  session_id: string;
+  branch: string | null;
+  base_sha: string | null;
+  started_at: string;
+  ended_at: string | null;
+  /** null while running; otherwise completed | blocked | cancelled | timed_out | crashed | superseded */
+  outcome: string | null;
+  summary: string | null;
+  files_modified: string[];
+  failure_count: number;
+}
+
+export interface TodoQuestion {
+  message_id: number;
+  text: string;
+  options: string[];
+}
+
+export interface TodoAttemptsView {
+  attempts: TodoAttempt[];
+  question: TodoQuestion | null;
+}
+
+/** Every run of a todo and the question it is waiting on, if any. */
+export function botzTodoAttempts(projectDir: string, todoId: string): Promise<TodoAttemptsView> {
+  return invoke<TodoAttemptsView>("botz_todo_attempts", { projectDir, todoId });
+}
+
+/** Answer a member's question; the member resumes with the answer. */
+export function botzAnswerQuestion(projectDir: string, todoId: string, answer: string): Promise<void> {
+  return invoke<void>("botz_answer_question", { projectDir, todoId, answer });
+}
+
+/** Send a waiting (blocked or in review) todo a follow-up message; it runs as a new attempt. */
+export function botzMessageMember(projectDir: string, todoId: string, text: string): Promise<void> {
+  return invoke<void>("botz_message_member", { projectDir, todoId, text });
+}
+
 export interface TodoWorkspace {
   branch: string | null;
   path: string | null;

@@ -1369,12 +1369,33 @@ pub async fn claim_todo(
     }))
 }
 
+/// Optional extras a member can attach to `complete_todo`.
+#[derive(Debug, Clone, Default)]
+pub struct CompleteTodoOptions {
+    /// Attempt the member was told it is running. A completion naming an attempt that is no
+    /// longer the open one is rejected; `None` is accepted as before.
+    pub attempt_id: Option<String>,
+    /// Paths the member reports having changed.
+    pub files_modified: Vec<String>,
+}
+
 pub async fn complete_todo(
     store: &PoolStore,
     sink: &dyn PoolEventSink,
     caller: &CallerContext<'_>,
     todo_id: &str,
     summary: &str,
+) -> anyhow::Result<Value> {
+    complete_todo_with(store, sink, caller, todo_id, summary, CompleteTodoOptions::default()).await
+}
+
+pub async fn complete_todo_with(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    caller: &CallerContext<'_>,
+    todo_id: &str,
+    summary: &str,
+    opts: CompleteTodoOptions,
 ) -> anyhow::Result<Value> {
     if summary.trim().is_empty() {
         anyhow::bail!("'summary' is required for action 'complete_todo'");
@@ -1393,6 +1414,33 @@ pub async fn complete_todo(
         anyhow::bail!("Cannot complete a cancelled todo.");
     }
     check_todo_ownership(&todo, caller)?;
+
+    // A completion from an attempt that has been replaced (the member was restarted, or the
+    // todo was sent back and re-run) must not close the todo.
+    let reported_attempt = match opts.attempt_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(wanted) => {
+            let tid = todo.id.clone();
+            let open = store.read(move |db| db.open_todo_attempt(&tid)).await?;
+            match open {
+                Some(a) if a.id == wanted => Some(a.id),
+                Some(a) => anyhow::bail!(
+                    "Stale attempt: this todo is now on attempt {} but you reported attempt {wanted}. Your result was not recorded; read the todo and the pool chat again.",
+                    a.id
+                ),
+                None => {
+                    let tid = todo.id.clone();
+                    let known = store.read(move |db| db.list_todo_attempts(&tid)).await?;
+                    if known.iter().any(|a| a.id == wanted) {
+                        anyhow::bail!(
+                            "Stale attempt: attempt {wanted} already ended. Your result was not recorded."
+                        );
+                    }
+                    anyhow::bail!("Unknown attempt id {wanted} for this todo.");
+                }
+            }
+        }
+    };
 
     let result_msg_id = if let Some(ref psid) = todo.pool_session_id {
         let psid = psid.clone();
@@ -1440,6 +1488,13 @@ pub async fn complete_todo(
     store
         .write(move |db| db.complete_koi_todo(&id, result_msg_id))
         .await?;
+    if let Some(attempt) = reported_attempt {
+        let summary_owned = summary.to_string();
+        let files = opts.files_modified.clone();
+        let _ = store
+            .write(move |db| db.set_attempt_report(&attempt, &summary_owned, &files))
+            .await;
+    }
 
     // Release the Koi from the busy state so it can accept new work.
     // This matters when Piscis completes a Koi's todo from outside the
@@ -1473,6 +1528,74 @@ pub async fn complete_todo(
             short(&refreshed.id),
             refreshed.title
         ),
+    }))
+}
+
+/// A member asks the user (or the supervisor) a question and stops until it is answered.
+/// The todo becomes `blocked` with the question as its reason, and a `task_question` message
+/// carries the question and optional answer choices. Answer it with
+/// [`coordinator::answer_todo_question`].
+pub async fn ask_todo(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    caller: &CallerContext<'_>,
+    todo_id: &str,
+    question: &str,
+    options: &[String],
+) -> anyhow::Result<Value> {
+    let question = question.trim();
+    if question.is_empty() {
+        anyhow::bail!("'question' is required for action 'ask'");
+    }
+    let todo = find_todo_by_prefix(store, todo_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Todo '{}' not found", todo_id))?;
+    check_todo_ownership(&todo, caller)?;
+    if todo.status != "in_progress" {
+        anyhow::bail!("Only a running todo can ask a question (this one is '{}').", todo.status);
+    }
+    let options: Vec<String> = options
+        .iter()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+        .take(8)
+        .collect();
+
+    let id = todo.id.clone();
+    let reason = question.to_string();
+    store.write(move |db| db.block_koi_todo(&id, &reason)).await?;
+
+    if let Some(ref psid) = todo.pool_session_id {
+        let psid = psid.clone();
+        let owner = caller.memory_owner_id.to_string();
+        let tid = todo.id.clone();
+        let text = question.to_string();
+        let meta = json!({
+            "todo": { "id": todo.id, "owner_id": todo.owner_id, "status": "blocked" },
+            "question": question,
+            "options": options,
+        })
+        .to_string();
+        if let Ok(msg) = store
+            .write(move |db| {
+                db.insert_pool_message_ext(&psid, &owner, &text, "question", &meta, Some(&tid), None, Some("task_question"))
+            })
+            .await
+        {
+            emit_message(sink, &msg);
+        }
+    }
+    let refreshed = store
+        .read({
+            let id = todo.id.clone();
+            move |db| db.get_koi_todo(&id)
+        })
+        .await?
+        .unwrap_or(todo.clone());
+    emit_todo(sink, refreshed.pool_session_id.as_deref(), TodoChangeAction::Blocked, &refreshed);
+    Ok(json!({
+        "todo": piscis_core::host::TodoSnapshot::from(&refreshed),
+        "summary": "Question posted. Stop working now: this turn ends here and you will be resumed with the answer.",
     }))
 }
 

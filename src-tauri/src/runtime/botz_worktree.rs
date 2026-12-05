@@ -21,6 +21,8 @@ pub fn options() -> WorktreeOptions {
         // A todo without isolation would write into the user's checkout. Block it instead and
         // say why.
         allow_fallback: false,
+        // Off by default; a member working from an old base is told what changed instead.
+        stale_base_threshold: None,
     }
 }
 

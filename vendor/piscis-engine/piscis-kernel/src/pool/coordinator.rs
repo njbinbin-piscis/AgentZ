@@ -311,9 +311,80 @@ async fn execute_todo_turn_inner(
             .await;
     }
 
-    let task = todo.title.clone();
     let project_dir = pool_session.as_ref().and_then(|p| p.project_dir.as_deref());
-    let prompt = render_execute_prompt(&koi, &todo, project_dir);
+
+    // Stale-base guard: how far the project moved since this todo's branch was created.
+    let mut base_hint: Option<String> = None;
+    let mut recorded_base: Option<String> = None;
+    if let (Some(_), Some(dir)) = (lease.as_ref(), project_dir) {
+        let todo_id = todo.id.clone();
+        recorded_base = store
+            .read(move |db| db.get_todo_worktree(&todo_id))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|w| w.base_sha);
+        if let Some((behind, subjects)) = recorded_base
+            .as_deref()
+            .and_then(|sha| git::commits_behind(std::path::Path::new(dir), sha))
+        {
+            if behind > 0 {
+                if wt_opts.stale_base_threshold.is_some_and(|limit| limit > 0 && behind >= limit) {
+                    let text = format!(
+                        "\"{}\" started {behind} commits ago and the project has moved on ({}). \
+                         The todo is blocked; discard it or merge the current branch into the member branch, then resume.",
+                        todo.title,
+                        subjects.join("; ")
+                    );
+                    if let (git::WorktreeLifetime::PerTurn, Some(l)) = (wt_opts.lifetime, lease.as_ref()) {
+                        git::cleanup_worktree(&l.path, &koi.name, &todo.title);
+                    }
+                    block_with_notice(store, sink.as_ref(), &koi, &todo, canonical_pool_id.as_deref(), &text, "stale_base")
+                        .await;
+                    return Ok(KoiExecResult {
+                        success: false,
+                        reply: text,
+                        result_message_id: None,
+                        exit_kind: KoiTurnExit::Cancelled,
+                    });
+                }
+                base_hint = Some(format!(
+                    "[Project moved] The project has {behind} new commit(s) since your workspace was created. Newest: {}. \
+                     Re-read files that may have changed before you edit them.",
+                    subjects.join("; ")
+                ));
+            }
+        }
+    }
+
+    // One ledger row per run. An attempt is also what `complete_todo` is checked against.
+    let attempt_id = {
+        let todo_id = todo.id.clone();
+        let member = koi.id.clone();
+        let session = args.session_id.clone();
+        let branch = workspace
+            .as_ref()
+            .map(|_| git::koi_branch_name(&koi.name, &todo.id));
+        let base = recorded_base.clone();
+        store
+            .write(move |db| {
+                db.start_todo_attempt(&todo_id, &member, &session, branch.as_deref(), base.as_deref())
+            })
+            .await
+            .ok()
+    };
+
+    let task = todo.title.clone();
+    let mut prompt = render_execute_prompt(&koi, &todo, project_dir);
+    if let Some(hint) = base_hint {
+        prompt.push_str("\n\n");
+        prompt.push_str(&hint);
+    }
+    if let Some(id) = attempt_id.as_deref() {
+        prompt.push_str(&format!(
+            "\n\n[Attempt] This run is attempt {id}. When you call pool_org complete_todo, pass attempt_id=\"{id}\" and, if you changed files, files_modified (a list of paths). A completion that names an older attempt is rejected."
+        ));
+    }
     let timeout_secs = cfg.default_task_timeout_secs.max(koi_timeout_for_todo(
         &koi,
         todo.task_timeout_secs,
@@ -387,6 +458,20 @@ async fn execute_todo_turn_inner(
                 git::commit_worktree(&l.path, &format!("koi/{}: {}", koi.name, preview));
             }
         }
+    }
+
+    if let Some(id) = attempt_id.as_deref() {
+        finish_attempt(
+            store,
+            sink.as_ref(),
+            &koi,
+            &todo,
+            canonical_pool_id.as_deref(),
+            id,
+            outcome.exit_kind,
+            &raw_reply,
+        )
+        .await;
     }
 
     let result_msg_id = outcome_result?;
@@ -621,6 +706,59 @@ async fn notify_isolation_fallback(
     post_pool_notice(store, sink, koi, todo, pool_id, text, "worktree_fallback").await;
 }
 
+/// Infrastructure failures in a row after which a todo is blocked instead of retried again.
+pub const CIRCUIT_BREAKER_FAILURES: u32 = 3;
+
+/// Close the running attempt of a turn and trip the circuit breaker when the member keeps
+/// failing for reasons that are not its own work (crash, timeout). A member that finishes and
+/// reports failure is not counted: that is a result, not an outage.
+#[allow(clippy::too_many_arguments)]
+async fn finish_attempt(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    koi: &KoiDefinition,
+    todo: &KoiTodo,
+    pool_id: Option<&str>,
+    attempt_id: &str,
+    exit: KoiTurnExit,
+    raw_reply: &str,
+) {
+    let waiting = exit == KoiTurnExit::Completed
+        && refresh_todo(store, &todo.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "blocked");
+    let (outcome, infra) = match exit {
+        KoiTurnExit::Completed if waiting => ("blocked", false),
+        KoiTurnExit::Completed => ("completed", false),
+        KoiTurnExit::Cancelled => ("cancelled", false),
+        KoiTurnExit::TimedOut => ("timed_out", true),
+        KoiTurnExit::Crashed => ("crashed", true),
+    };
+    let id = attempt_id.to_string();
+    let summary = truncate_chars(raw_reply, 2000);
+    let streak = store
+        .write(move |db| db.end_todo_attempt(&id, outcome, Some(&summary), infra))
+        .await
+        .unwrap_or(0);
+    if streak < CIRCUIT_BREAKER_FAILURES {
+        return;
+    }
+    let still_open = refresh_todo(store, &todo.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|t| !matches!(t.status.as_str(), "done" | "cancelled" | "blocked"));
+    if still_open {
+        let text = format!(
+            "{} failed {streak} times in a row on \"{}\" ({outcome}). The todo is blocked; check the model and network, then resume it.",
+            koi.name, todo.title
+        );
+        block_with_notice(store, sink, koi, todo, pool_id, &text, "circuit_breaker").await;
+    }
+}
+
 async fn block_for_isolation_failure(
     store: &PoolStore,
     sink: &dyn PoolEventSink,
@@ -628,6 +766,18 @@ async fn block_for_isolation_failure(
     todo: &KoiTodo,
     pool_id: Option<&str>,
     text: &str,
+) {
+    block_with_notice(store, sink, koi, todo, pool_id, text, "worktree_blocked").await;
+}
+
+async fn block_with_notice(
+    store: &PoolStore,
+    sink: &dyn PoolEventSink,
+    koi: &KoiDefinition,
+    todo: &KoiTodo,
+    pool_id: Option<&str>,
+    text: &str,
+    event: &'static str,
 ) {
     let todo_id = todo.id.clone();
     let reason = text.to_string();
@@ -642,7 +792,7 @@ async fn block_for_isolation_failure(
             todo: (&refreshed).into(),
         });
     }
-    post_pool_notice(store, sink, koi, todo, pool_id, text.to_string(), "worktree_blocked").await;
+    post_pool_notice(store, sink, koi, todo, pool_id, text.to_string(), event).await;
 }
 
 /// Remove the worktree a todo kept (see [`git::WorktreeLifetime::PerTodo`]) and forget its
@@ -1069,6 +1219,21 @@ pub async fn resume_blocked_todo(
     todo_id: &str,
     triggered_by: &str,
 ) -> anyhow::Result<KoiTodo> {
+    resume_blocked_todo_with(store, sink, subagent, cfg, todo_id, triggered_by, None).await
+}
+
+/// Like [`resume_blocked_todo`], and hands the member `input` (review feedback, an answer, a
+/// message from the user) as extra context of the new attempt. The member keeps the same
+/// session and, with [`git::WorktreeLifetime::PerTodo`], the same workspace.
+pub async fn resume_blocked_todo_with(
+    store: &PoolStore,
+    sink: Arc<dyn PoolEventSink>,
+    subagent: Arc<dyn SubagentRuntime>,
+    cfg: &CoordinatorConfig,
+    todo_id: &str,
+    triggered_by: &str,
+    input: Option<String>,
+) -> anyhow::Result<KoiTodo> {
     let todo_lookup = todo_id.to_string();
     let todo = store
         .read(move |db| db.get_koi_todo(&todo_lookup))
@@ -1175,7 +1340,7 @@ pub async fn resume_blocked_todo(
             assign_msg_id: None,
             session_id,
             extra_tool_profile: Vec::new(),
-            extra_system_context: None,
+            extra_system_context: input,
         };
         if let Err(e) = execute_todo_turn(&store_cl, sink_cl, subagent_cl, &cfg_cl, args).await {
             tracing::warn!(
@@ -1192,6 +1357,59 @@ pub async fn resume_blocked_todo(
         .read(move |db| db.get_koi_todo(&todo_id))
         .await?
         .ok_or_else(|| anyhow::anyhow!("Todo '{}' disappeared after resume", todo.id))
+}
+
+/// Answer the open question of a blocked todo and resume the member with the answer.
+pub async fn answer_todo_question(
+    store: &PoolStore,
+    sink: Arc<dyn PoolEventSink>,
+    subagent: Arc<dyn SubagentRuntime>,
+    cfg: &CoordinatorConfig,
+    todo_id: &str,
+    answer: &str,
+    answered_by: &str,
+) -> anyhow::Result<KoiTodo> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        anyhow::bail!("The answer is empty.");
+    }
+    let lookup = todo_id.to_string();
+    let (todo, question) = store
+        .read(move |db| {
+            let todo = db.get_koi_todo(&lookup)?;
+            let question = db.latest_todo_message(&lookup, "task_question")?;
+            Ok((todo, question))
+        })
+        .await?;
+    let todo = todo.ok_or_else(|| anyhow::anyhow!("Todo '{}' not found", todo_id))?;
+    if todo.status != "blocked" {
+        anyhow::bail!("Todo '{}' is '{}' and is not waiting for an answer.", todo.id, todo.status);
+    }
+    let question = question.ok_or_else(|| anyhow::anyhow!("Todo '{}' has no open question.", todo.id))?;
+    if let Some(pool_id) = todo.pool_session_id.as_deref() {
+        let meta = json!({ "todo_id": todo.id, "question_message_id": question.id }).to_string();
+        let msg = insert_ext_message(
+            store,
+            pool_id,
+            answered_by,
+            answer,
+            "answer",
+            &meta,
+            Some(&todo.id),
+            Some(question.id),
+            Some("task_answer"),
+        )
+        .await?;
+        sink.as_ref().emit_pool(&PoolEvent::MessageAppended {
+            pool_id: pool_id.to_string(),
+            message: (&msg).into(),
+        });
+    }
+    let input = format!(
+        "[Answer] You asked: {}\nAnswer from {answered_by}: {answer}\nContinue the task from where you stopped.",
+        question.content
+    );
+    resume_blocked_todo_with(store, sink, subagent, cfg, &todo.id, answered_by, Some(input)).await
 }
 
 /// Cancel the original todo and create a fresh one for a different

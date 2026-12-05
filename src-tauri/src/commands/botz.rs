@@ -603,6 +603,131 @@ pub async fn botz_todo_diff(
 }
 
 #[derive(Debug, Serialize)]
+pub struct TodoQuestion {
+    pub message_id: i64,
+    pub text: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TodoAttemptsView {
+    pub attempts: Vec<piscis_core::models::TodoAttempt>,
+    /// The member's unanswered question, while the todo is waiting for it.
+    pub question: Option<TodoQuestion>,
+}
+
+/// Every run of a todo (newest last) and the question it is waiting on, if any.
+#[tauri::command]
+pub async fn botz_todo_attempts(
+    app: AppHandle,
+    project_dir: String,
+    todo_id: String,
+) -> Result<TodoAttemptsView, String> {
+    let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    let db = db.lock().await;
+    let attempts = db.list_todo_attempts(&todo_id).map_err(|e| e.to_string())?;
+    let waiting = db
+        .get_koi_todo(&todo_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|t| t.status == "blocked");
+    let question = if waiting {
+        db.latest_todo_message(&todo_id, "task_question").map_err(|e| e.to_string())?.map(|m| {
+            let options = serde_json::from_str::<serde_json::Value>(&m.metadata)
+                .ok()
+                .and_then(|v| v.get("options").cloned())
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                .unwrap_or_default();
+            TodoQuestion { message_id: m.id, text: m.content, options }
+        })
+    } else {
+        None
+    };
+    Ok(TodoAttemptsView { attempts, question })
+}
+
+fn runtime_config() -> piscis_kernel::pool::coordinator::CoordinatorConfig {
+    piscis_kernel::pool::coordinator::CoordinatorConfig::default()
+}
+
+/// Answer a member's question; the member resumes on the same workspace with the answer.
+#[tauri::command]
+pub async fn botz_answer_question(
+    app: AppHandle,
+    project_dir: String,
+    todo_id: String,
+    answer: String,
+) -> Result<(), String> {
+    let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    let store = piscis_kernel::pool::store::PoolStore::new(db);
+    let (subagent, sink) = crate::runtime::koi::pool_wiring(&app);
+    piscis_kernel::pool::coordinator::answer_todo_question(
+        &store,
+        sink,
+        subagent,
+        &runtime_config(),
+        &todo_id,
+        &answer,
+        USER_SENDER,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_board_changed(&app);
+    Ok(())
+}
+
+/// Send a member a message about a todo that is waiting (blocked or in review). The member
+/// continues the same todo as a new attempt, in the same session and workspace.
+#[tauri::command]
+pub async fn botz_message_member(
+    app: AppHandle,
+    project_dir: String,
+    todo_id: String,
+    text: String,
+) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("message is empty".into());
+    }
+    let (db, _s) = open_project_kernel_state(&app, &project_dir)?;
+    let status = {
+        let guard = db.lock().await;
+        guard
+            .get_koi_todo(&todo_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("todo '{todo_id}' not found"))?
+            .status
+    };
+    if !matches!(status.as_str(), "blocked" | "needs_review") {
+        return Err(format!("this todo is '{status}'; only a waiting todo can take a follow-up message"));
+    }
+    follow_up(&app, db, &todo_id, format!("[Message from {USER_SENDER}]\n{text}")).await?;
+    emit_board_changed(&app);
+    Ok(())
+}
+
+async fn follow_up(
+    app: &AppHandle,
+    db: std::sync::Arc<tokio::sync::Mutex<piscis_kernel::store::db::Database>>,
+    todo_id: &str,
+    input: String,
+) -> Result<(), String> {
+    let store = piscis_kernel::pool::store::PoolStore::new(db);
+    let (subagent, sink) = crate::runtime::koi::pool_wiring(app);
+    piscis_kernel::pool::coordinator::resume_blocked_todo_with(
+        &store,
+        sink,
+        subagent,
+        &runtime_config(),
+        todo_id,
+        USER_SENDER,
+        Some(input),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
 pub struct TodoWorkspace {
     pub branch: Option<String>,
     pub path: Option<String>,
@@ -802,11 +927,18 @@ pub async fn botz_review_todo(
         ReviewOutcome { status: "done".into(), merged, message }
     } else {
         let note = feedback.clone().unwrap_or_else(|| "Changes requested.".to_string());
-        let description = format!("{}\n\n## Review feedback\n{}", todo.description.trim(), note);
-        let db = db.lock().await;
-        db.update_koi_todo(&todo_id, None, Some(description.trim()), Some("todo"), None)
-            .map_err(|e| e.to_string())?;
-        ReviewOutcome { status: "todo".into(), merged: false, message: "sent back with feedback".into() }
+        if matches!(todo.status.as_str(), "blocked" | "needs_review") {
+            // The same member continues the same todo as a new attempt, in the same session
+            // and workspace, with the feedback as input. The description stays as written.
+            follow_up(&app, db_arc.clone(), &todo_id, format!("[Review feedback from {USER_SENDER}]\n{note}")).await?;
+            ReviewOutcome { status: "in_progress".into(), merged: false, message: "sent back with feedback".into() }
+        } else {
+            let description = format!("{}\n\n## Review feedback\n{}", todo.description.trim(), note);
+            let db = db.lock().await;
+            db.update_koi_todo(&todo_id, None, Some(description.trim()), Some("todo"), None)
+                .map_err(|e| e.to_string())?;
+            ReviewOutcome { status: "todo".into(), merged: false, message: "sent back with feedback".into() }
+        }
     };
 
     if let Some(pool) = pool.as_deref() {

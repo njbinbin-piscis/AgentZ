@@ -1343,6 +1343,29 @@ impl Database {
         ",
         );
 
+        // One row per member run on a todo (attempt ledger). Additive: older databases get the
+        // table on open and ignore it when downgraded.
+        let _ = self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS todo_attempts (
+                id TEXT PRIMARY KEY,
+                todo_id TEXT NOT NULL,
+                member TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                base_sha TEXT,
+                branch TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                outcome TEXT,
+                summary TEXT,
+                files_modified TEXT,
+                tokens INTEGER,
+                failure_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_todo_attempts_todo ON todo_attempts(todo_id, started_at);
+        ",
+        );
+
         // Chat Pool sessions and messages
         let _ = self.conn.execute_batch("
             CREATE TABLE IF NOT EXISTS pool_sessions (
@@ -4647,6 +4670,132 @@ impl Database {
         Ok(())
     }
 
+    // ── attempt ledger ──────────────────────────────────────────────────
+
+    fn attempt_from_row(r: &Row<'_>) -> rusqlite::Result<piscis_core::models::TodoAttempt> {
+        let files: Option<String> = r.get(10)?;
+        Ok(piscis_core::models::TodoAttempt {
+            id: r.get(0)?,
+            todo_id: r.get(1)?,
+            member: r.get(2)?,
+            session_id: r.get(3)?,
+            base_sha: r.get(4)?,
+            branch: r.get(5)?,
+            started_at: r.get(6)?,
+            ended_at: r.get(7)?,
+            outcome: r.get(8)?,
+            summary: r.get(9)?,
+            files_modified: files
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default(),
+            tokens: r.get(11)?,
+            failure_count: r.get::<_, i64>(12)?.max(0) as u32,
+        })
+    }
+
+    const ATTEMPT_COLS: &'static str =
+        "id, todo_id, member, session_id, base_sha, branch, started_at, ended_at, outcome, summary, files_modified, tokens, failure_count";
+
+    /// Open a new attempt for a todo. An attempt that was never closed (crash, restart) is
+    /// marked `superseded` first, so at most one attempt per todo is open.
+    pub fn start_todo_attempt(
+        &self,
+        todo_id: &str,
+        member: &str,
+        session_id: &str,
+        branch: Option<&str>,
+        base_sha: Option<&str>,
+    ) -> Result<String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE todo_attempts SET ended_at = ?2, outcome = 'superseded' WHERE todo_id = ?1 AND ended_at IS NULL",
+            params![todo_id, now],
+        )?;
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO todo_attempts (id, todo_id, member, session_id, base_sha, branch, started_at, failure_count) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![id, todo_id, member, session_id, base_sha, branch, now],
+        )?;
+        Ok(id)
+    }
+
+    /// The attempt that is still running for a todo, if any.
+    pub fn open_todo_attempt(&self, todo_id: &str) -> Result<Option<piscis_core::models::TodoAttempt>> {
+        let sql = format!(
+            "SELECT {} FROM todo_attempts WHERE todo_id = ?1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
+            Self::ATTEMPT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(params![todo_id], Self::attempt_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Every attempt of a todo, oldest first.
+    pub fn list_todo_attempts(&self, todo_id: &str) -> Result<Vec<piscis_core::models::TodoAttempt>> {
+        let sql = format!(
+            "SELECT {} FROM todo_attempts WHERE todo_id = ?1 ORDER BY started_at ASC, rowid ASC",
+            Self::ATTEMPT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![todo_id], Self::attempt_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Record what a member reported (`complete_todo`) on a running attempt.
+    pub fn set_attempt_report(
+        &self,
+        attempt_id: &str,
+        summary: &str,
+        files_modified: &[String],
+    ) -> Result<()> {
+        let files = serde_json::to_string(files_modified)?;
+        self.conn.execute(
+            "UPDATE todo_attempts SET summary = ?2, files_modified = ?3 WHERE id = ?1",
+            params![attempt_id, summary, files],
+        )?;
+        Ok(())
+    }
+
+    /// Close an attempt. `infra_failure` outcomes extend the failure streak, every other
+    /// outcome resets it. Closing an already closed attempt changes nothing.
+    pub fn end_todo_attempt(
+        &self,
+        attempt_id: &str,
+        outcome: &str,
+        summary: Option<&str>,
+        infra_failure: bool,
+    ) -> Result<u32> {
+        let now = Utc::now().to_rfc3339();
+        let todo_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT todo_id FROM todo_attempts WHERE id = ?1 AND ended_at IS NULL",
+                params![attempt_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(todo_id) = todo_id else {
+            return Ok(0);
+        };
+        let previous: i64 = self
+            .conn
+            .query_row(
+                "SELECT failure_count FROM todo_attempts WHERE todo_id = ?1 AND id <> ?2 AND ended_at IS NOT NULL \
+                 ORDER BY ended_at DESC, rowid DESC LIMIT 1",
+                params![todo_id, attempt_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let streak = if infra_failure { previous.max(0) as u32 + 1 } else { 0 };
+        self.conn.execute(
+            "UPDATE todo_attempts SET ended_at = ?2, outcome = ?3, summary = COALESCE(summary, ?4), failure_count = ?5 \
+             WHERE id = ?1",
+            params![attempt_id, now, outcome, summary, streak as i64],
+        )?;
+        Ok(streak)
+    }
+
     pub fn set_koi_todo_integration_status(&self, id: &str, status: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -5752,6 +5901,22 @@ impl Database {
             params![message_id, todo_id],
         )?;
         Ok(())
+    }
+
+    /// Newest pool message of a todo with the given `event_type` (for example the open
+    /// `task_question`).
+    pub fn latest_todo_message(
+        &self,
+        todo_id: &str,
+        event_type: &str,
+    ) -> Result<Option<piscis_core::models::PoolMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, pool_session_id, sender_id, content, msg_type, metadata, \
+             todo_id, reply_to_message_id, event_type, created_at \
+             FROM pool_messages WHERE todo_id = ?1 AND event_type = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![todo_id, event_type], Self::map_pool_message)?;
+        Ok(rows.next().transpose()?)
     }
 
     pub fn get_pool_message_by_id(

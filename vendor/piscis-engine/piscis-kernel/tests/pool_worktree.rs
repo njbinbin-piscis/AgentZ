@@ -174,6 +174,7 @@ async fn per_todo_lifetime_keeps_the_worktree_and_release_removes_it() {
         lifetime: WorktreeLifetime::PerTodo,
         root: Some(root.clone()),
         allow_fallback: false,
+        ..Default::default()
     });
     f.run_turn().await;
     let first = f.workspace_of(0);
@@ -229,6 +230,7 @@ async fn failed_isolation_blocks_the_todo_when_fallback_is_off() {
         lifetime: WorktreeLifetime::PerTodo,
         root: Some(obstructed_root(&f)),
         allow_fallback: false,
+        ..Default::default()
     });
     let res = f.run_turn().await;
     assert!(!res.success);
@@ -250,6 +252,7 @@ async fn fallback_runs_in_the_project_and_never_commits_the_users_changes() {
         lifetime: WorktreeLifetime::PerTurn,
         root: Some(obstructed_root(&f)),
         allow_fallback: true,
+        ..Default::default()
     });
     std::fs::write(f.proj.join("mine.txt"), "uncommitted").unwrap();
     let res = f.run_turn().await;

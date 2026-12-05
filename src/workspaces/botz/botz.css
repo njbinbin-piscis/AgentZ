@@ -1282,3 +1282,48 @@
 .botz-mail { position: absolute; top: 4px; left: 6px; font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--accent, #2d6cdf); color: #fff; }
 .botz-card-parent { opacity: 0.6; }
 .botz-concurrency { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+
+.botz-attempts {
+  margin: 6px 10px;
+  font-size: 12px;
+}
+.botz-question {
+  border: 1px solid var(--accent, #6b8afd);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+}
+.botz-question p {
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+}
+.botz-question-options,
+.botz-question-free {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.botz-question-free input {
+  flex: 1;
+  min-width: 120px;
+}
+.botz-attempt-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.botz-attempt-list li {
+  margin-bottom: 4px;
+}
+.botz-attempt-list li.failed .botz-attempt-head {
+  color: var(--danger, #d9534f);
+}
+.botz-attempt-head,
+.botz-attempt-summary,
+.botz-attempt-files {
+  display: block;
+}
+.botz-attempt-summary,
+.botz-attempt-files {
+  opacity: 0.75;
+}

@@ -34,6 +34,9 @@ pub struct PoolOrgTool {
     pub subagent: Option<Arc<dyn SubagentRuntime>>,
     /// Coordinator configuration (task timeout, worktree usage).
     pub coordinator_cfg: CoordinatorConfig,
+    /// Offer the `ask` action (a member stops and asks the user a question). Off unless the
+    /// host enables it with `builtin_tool_enabled["pool_org_ask"] = true`.
+    pub ask_enabled: bool,
 }
 
 impl PoolOrgTool {
@@ -84,52 +87,8 @@ impl PoolOrgTool {
     }
 }
 
-#[async_trait]
-impl Tool for PoolOrgTool {
-    fn name(&self) -> &str {
-        "pool_org"
-    }
-
-    fn description(&self) -> &str {
-        "Manage project pools, lifecycle, and organization specs. Use this to set up collaborative projects. \
-         \
-         Actions: \
-         - 'create': Create a new project pool with a name and org_spec. Optionally provide 'project_dir' to bind a filesystem directory (auto-initializes Git repo for Koi worktree isolation). \
-         - 'read': Read the org_spec for an existing pool. \
-         - 'update': Update the org_spec for an existing pool. \
-         - 'list': List all project pools with their status. \
-         - 'add_member': Add a Koi to this project's team (requires pool_id, koi_id). A Koi must be a member before it can be assigned work. \
-         - 'remove_member': Remove a Koi from this project's team (requires pool_id, koi_id). Refused while the Koi still has active todos here. \
-         - 'list_members': List the Koi that are members of this project (requires pool_id). \
-         - 'assign_koi': Piscis's standard way to assign concrete work to a Koi (the Koi must already be a project member — call 'add_member' first). It creates a todo, posts the controlled assignment, and requests Koi execution. \
-         - 'pause': Pause a project (freezes task scheduling). \
-         - 'resume': Resume a paused or archived project. \
-         - 'archive': Archive a project (read-only). \
-         - 'find_related': Search for existing projects by keywords. \
-         - 'get_messages': Read recent messages for a project pool (requires pool_id, optional limit). \
-         - 'get_todos': Read koi_todos associated with a project pool (requires pool_id). \
-         - 'post_status': Piscis-only controlled status message for supervisor notes, decisions, or waiting explanations. This does not trigger @! mention fan-out. \
-         - 'wait_for_koi': Piscis-only real elapsed-time wait after assigning/resuming/replacing work. Uses host-side sleep/backoff and returns structured status counts. \
-         - 'create_todo': Create a new todo for yourself (requires pool_id, title; optional description, priority). Use this when you receive real work via `@!mention` or self-identify a task. \
-         - 'claim_todo': Claim an existing unclaimed todo (requires todo_id). Marks it in_progress and assigns it to you. \
-         - 'complete_todo': Mark a todo as done (requires todo_id, summary). The summary is a concise description of what was accomplished — it becomes the visible result in the pool chat. Piscis can complete any todo; Koi can only complete their own. Completing a todo does NOT hand off the next step automatically. \
-         - 'cancel_todo': Cancel a todo (requires todo_id, optional reason). Piscis can cancel any todo; Koi can only cancel their own — to cancel someone else's, @piscis in pool_chat. \
-         - 'resume_todo': Resume a blocked or needs_review todo (requires todo_id). This restarts execution for the existing task from its current project context. Piscis should decide when to use this. \
-         - 'replace_todo': Replace an existing todo with a new owner/task (requires todo_id, new_owner_id, task, reason). This cancels the original todo so it cannot be resumed, creates a replacement todo, and notifies the new owner. Piscis should decide when to use this. \
-         - 'delete_todo': Permanently delete todo rows from the board. Use `todo_id` for a single delete, or `pool_id` plus `delete_status` / `delete_owner_id` for filtered batch cleanup (for example deleting all cancelled todos in one pool). Piscis-only. \
-         - 'update_todo_status': Update a todo's status (requires todo_id, status). Piscis can change any; Koi can only change their own. Valid statuses: todo, in_progress, blocked. This changes task-board state, but teammates still need an explicit `pool_chat` update if they should react. \
-         - 'merge_branches': Piscis-only supervisor integration action. Merge one Koi branch (pass branch=...) or all remaining koi/* branches into main after review. Prefer incremental single-branch merges when integration_ready todos exist on the board. \
-         \
-         Workflow: ALWAYS call 'list' first to see all existing pools. \
-         Then use 'find_related' to search for related projects by keywords. \
-         Only call 'create' if no existing pool covers the requested work — \
-         if an active or paused pool is related, add tasks to it instead of creating a new pool. \
-         After creating a new pool, Piscis must use 'assign_koi' to kick off work, then call 'wait_for_koi' before judging progress. Piscis does not use pool_chat directly. When todos are done, Piscis must explicitly review and merge incrementally via 'merge_branches' (optionally branch=...) or request rework; Koi completion alone is not final delivery. Use depends_on on assign_koi/create_todo to serialize waves when org_spec requires upstream merge before downstream work. \
-         During heartbeat/routine checks: NEVER create new pools — only manage existing ones. \
-         Team workflow hints (waves / sequential / review) are enforced via org_spec plus depends_on on assign_koi/create_todo — use depends_on to serialize waves when the org_spec or team hint requires upstream work before downstream dispatch."
-    }
-
-    fn input_schema(&self) -> Value {
+impl PoolOrgTool {
+    fn base_input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -252,10 +211,84 @@ impl Tool for PoolOrgTool {
                 "new_owner_id": {
                     "type": "string",
                     "description": "For replace_todo: the replacement Koi who should take over the task"
+                },
+                "attempt_id": {
+                    "type": "string",
+                    "description": "For complete_todo: the attempt id given in your task prompt. A completion naming an older attempt is rejected."
+                },
+                "files_modified": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For complete_todo: optional list of the files you changed."
                 }
             },
             "required": ["action"]
         })
+    }
+}
+
+#[async_trait]
+impl Tool for PoolOrgTool {
+    fn name(&self) -> &str {
+        "pool_org"
+    }
+
+    fn description(&self) -> &str {
+        "Manage project pools, lifecycle, and organization specs. Use this to set up collaborative projects. \
+         \
+         Actions: \
+         - 'create': Create a new project pool with a name and org_spec. Optionally provide 'project_dir' to bind a filesystem directory (auto-initializes Git repo for Koi worktree isolation). \
+         - 'read': Read the org_spec for an existing pool. \
+         - 'update': Update the org_spec for an existing pool. \
+         - 'list': List all project pools with their status. \
+         - 'add_member': Add a Koi to this project's team (requires pool_id, koi_id). A Koi must be a member before it can be assigned work. \
+         - 'remove_member': Remove a Koi from this project's team (requires pool_id, koi_id). Refused while the Koi still has active todos here. \
+         - 'list_members': List the Koi that are members of this project (requires pool_id). \
+         - 'assign_koi': Piscis's standard way to assign concrete work to a Koi (the Koi must already be a project member — call 'add_member' first). It creates a todo, posts the controlled assignment, and requests Koi execution. \
+         - 'pause': Pause a project (freezes task scheduling). \
+         - 'resume': Resume a paused or archived project. \
+         - 'archive': Archive a project (read-only). \
+         - 'find_related': Search for existing projects by keywords. \
+         - 'get_messages': Read recent messages for a project pool (requires pool_id, optional limit). \
+         - 'get_todos': Read koi_todos associated with a project pool (requires pool_id). \
+         - 'post_status': Piscis-only controlled status message for supervisor notes, decisions, or waiting explanations. This does not trigger @! mention fan-out. \
+         - 'wait_for_koi': Piscis-only real elapsed-time wait after assigning/resuming/replacing work. Uses host-side sleep/backoff and returns structured status counts. \
+         - 'create_todo': Create a new todo for yourself (requires pool_id, title; optional description, priority). Use this when you receive real work via `@!mention` or self-identify a task. \
+         - 'claim_todo': Claim an existing unclaimed todo (requires todo_id). Marks it in_progress and assigns it to you. \
+         - 'complete_todo': Mark a todo as done (requires todo_id, summary). The summary is a concise description of what was accomplished — it becomes the visible result in the pool chat. Piscis can complete any todo; Koi can only complete their own. Completing a todo does NOT hand off the next step automatically. \
+         - 'cancel_todo': Cancel a todo (requires todo_id, optional reason). Piscis can cancel any todo; Koi can only cancel their own — to cancel someone else's, @piscis in pool_chat. \
+         - 'resume_todo': Resume a blocked or needs_review todo (requires todo_id). This restarts execution for the existing task from its current project context. Piscis should decide when to use this. \
+         - 'replace_todo': Replace an existing todo with a new owner/task (requires todo_id, new_owner_id, task, reason). This cancels the original todo so it cannot be resumed, creates a replacement todo, and notifies the new owner. Piscis should decide when to use this. \
+         - 'delete_todo': Permanently delete todo rows from the board. Use `todo_id` for a single delete, or `pool_id` plus `delete_status` / `delete_owner_id` for filtered batch cleanup (for example deleting all cancelled todos in one pool). Piscis-only. \
+         - 'update_todo_status': Update a todo's status (requires todo_id, status). Piscis can change any; Koi can only change their own. Valid statuses: todo, in_progress, blocked. This changes task-board state, but teammates still need an explicit `pool_chat` update if they should react. \
+         - 'merge_branches': Piscis-only supervisor integration action. Merge one Koi branch (pass branch=...) or all remaining koi/* branches into main after review. Prefer incremental single-branch merges when integration_ready todos exist on the board. \
+         \
+         Workflow: ALWAYS call 'list' first to see all existing pools. \
+         Then use 'find_related' to search for related projects by keywords. \
+         Only call 'create' if no existing pool covers the requested work — \
+         if an active or paused pool is related, add tasks to it instead of creating a new pool. \
+         After creating a new pool, Piscis must use 'assign_koi' to kick off work, then call 'wait_for_koi' before judging progress. Piscis does not use pool_chat directly. When todos are done, Piscis must explicitly review and merge incrementally via 'merge_branches' (optionally branch=...) or request rework; Koi completion alone is not final delivery. Use depends_on on assign_koi/create_todo to serialize waves when org_spec requires upstream merge before downstream work. \
+         During heartbeat/routine checks: NEVER create new pools — only manage existing ones. \
+         Team workflow hints (waves / sequential / review) are enforced via org_spec plus depends_on on assign_koi/create_todo — use depends_on to serialize waves when the org_spec or team hint requires upstream work before downstream dispatch."
+    }
+
+    fn input_schema(&self) -> Value {
+        let mut schema = self.base_input_schema();
+        if self.ask_enabled {
+            if let Some(list) = schema["properties"]["action"]["enum"].as_array_mut() {
+                list.push(json!("ask"));
+            }
+            schema["properties"]["question"] = json!({
+                "type": "string",
+                "description": "For ask: the question for the user. Ask only when you cannot continue without the answer."
+            });
+            schema["properties"]["options"] = json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "For ask: optional answer choices (up to 8)."
+            });
+        }
+        schema
     }
 
     fn is_read_only(&self) -> bool {
@@ -494,7 +527,29 @@ impl Tool for PoolOrgTool {
                         "'summary' is required for action 'complete_todo'. Provide a concise description of what was accomplished.",
                     ));
                 }
-                match services::complete_todo(&self.store, &*self.sink, &caller, todo_id, summary).await {
+                let opts = services::CompleteTodoOptions {
+                    attempt_id: input["attempt_id"].as_str().map(str::to_string),
+                    files_modified: input["files_modified"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default(),
+                };
+                match services::complete_todo_with(&self.store, &*self.sink, &caller, todo_id, summary, opts).await {
+                    Ok(v) => Ok(ToolResult::ok(Self::summary_of(&v))),
+                    Err(e) => Ok(ToolResult::err(e.to_string())),
+                }
+            }
+            "ask" if self.ask_enabled => {
+                let todo_id = input["todo_id"].as_str().unwrap_or("");
+                let question = input["question"].as_str().unwrap_or("");
+                if todo_id.is_empty() {
+                    return Ok(ToolResult::err("'todo_id' is required for action 'ask'"));
+                }
+                let options: Vec<String> = input["options"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                match services::ask_todo(&self.store, &*self.sink, &caller, todo_id, question, &options).await {
                     Ok(v) => Ok(ToolResult::ok(Self::summary_of(&v))),
                     Err(e) => Ok(ToolResult::err(e.to_string())),
                 }

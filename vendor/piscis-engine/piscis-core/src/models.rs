@@ -35,6 +35,28 @@ pub struct KoiTodo {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One run of a member on a todo. The ledger answers "what happened, in which workspace, and
+/// did it work" for every try, not only the last one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TodoAttempt {
+    pub id: String,
+    pub todo_id: String,
+    pub member: String,
+    pub session_id: String,
+    pub branch: Option<String>,
+    pub base_sha: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// `None` while the attempt is running. Otherwise `completed`, `cancelled`, `timed_out`,
+    /// `crashed` or `superseded`.
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub files_modified: Vec<String>,
+    pub tokens: Option<i64>,
+    /// Infrastructure failures in a row, counting this attempt. Reset by any other outcome.
+    pub failure_count: u32,
+}
+
 /// Where a todo's isolated git worktree lives and what it was based on.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TodoWorktree {

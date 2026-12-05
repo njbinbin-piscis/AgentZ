@@ -22,6 +22,7 @@ import {
 import type { AgentInfo } from "../../services/tauri/agents";
 import {
   botzAssignMember,
+  botzMessageMember,
   botzOpenRoom,
   botzRoomTodos,
   botzSetRoomMembers,
@@ -36,6 +37,7 @@ import { useStickToBottom } from "../../hooks/useStickToBottom";
 import Avatar from "./Avatar";
 import BotPicker from "./BotPicker";
 import ReviewPanel from "./ReviewPanel";
+import TodoAttempts from "./TodoAttempts";
 import { activityFromEvent, parentOf, unreadFor, deskGrid, koiIdFromSession, koiTaskSessionId, type Activity } from "./activity";
 
 const COORDINATOR = "__coordinator__";
@@ -712,6 +714,13 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
     if (!text || !poolId || !desk || desk === COORDINATOR) return;
     setMemberInput("");
     try {
+      const selected = deskTodos.find((x) => x.id === todoSel);
+      if (selected && (selected.status === "blocked" || selected.status === "needs_review")) {
+        // A waiting todo continues as a new attempt, in the same session and workspace.
+        await botzMessageMember(room.dir, selected.id, text);
+        void refresh();
+        return;
+      }
       const td = await botzAssignMember(room.dir, poolId, desk, text);
       setTodoSel(td.id);
       void refresh();
@@ -719,7 +728,7 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
       setError(String(e));
       setMemberInput(text);
     }
-  }, [desk, memberInput, poolId, refresh, room.dir]);
+  }, [desk, deskTodos, memberInput, poolId, refresh, room.dir, todoSel]);
 
   const grid = deskGrid(members.length);
   const coordActivity = activity[COORDINATOR] ?? (busy ? "thinking" : "idle");
@@ -1013,6 +1022,14 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
                       </button>
                     ))}
                   </div>
+                )}
+                {desk !== COORDINATOR && todoSel && (
+                  <TodoAttempts
+                    projectDir={room.dir}
+                    todoId={todoSel}
+                    status={deskTodos.find((td) => td.id === todoSel)?.status ?? ""}
+                    onChanged={() => void refresh()}
+                  />
                 )}
                 <SessionTranscript messages={transcript} live={openSessionId ? live[openSessionId] : undefined} sessionKey={openSessionId} />
                 {desk === COORDINATOR ? (

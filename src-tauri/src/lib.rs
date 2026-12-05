@@ -253,6 +253,9 @@ pub fn run() {
             commands::agent_task::agent_task_merge_preview,
             commands::agent_task::agent_task_discard,
             commands::botz::botz_todo_workspace,
+            commands::botz::botz_todo_attempts,
+            commands::botz::botz_answer_question,
+            commands::botz::botz_message_member,
             commands::botz::botz_discard_todo_workspace,
             commands::agent_task::agent_task_open_pr,
             // Embedded browser panel (CDP via chromiumoxide)

@@ -5,6 +5,23 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.84] - 2026-12-06
+
+### Added
+
+- **BotZ attempt history.** Selecting a todo in a member's desk lists every run of it (outcome, time, summary, files changed). Backed by the engine's attempt ledger (`v0.8.87`).
+- **Members can ask you a question.** A member that cannot continue stops and asks (`pool_org` action `ask`); the room shows the question as a card with the member's answer choices and a free-text field. Your answer resumes the same member, in the same session and workspace, with the answer as input.
+- **Follow-up attempts.** "Request changes" in the review panel and a message to a member whose todo is waiting (blocked or in review) now continue the same todo as a new attempt instead of rewriting the description and queueing a new run.
+
+### Changed
+
+- A member that crashes or times out three times in a row on a todo is blocked with a notice instead of being retried again. A member that finishes and reports a problem is not counted.
+- `complete_todo` from a member names its attempt; a completion from an attempt that has been replaced is rejected and cannot close the todo.
+- Engine pin advanced to `v0.8.87`.
+
+### Not included
+
+- The engine's stale-base guard (`stale_base_threshold`) is available but left off in AgentZ; a member working from an old base is not blocked.
 ## [1.0.83] - 2026-12-06
 
 ### Fixed

@@ -216,6 +216,12 @@ pub fn register_neutral_into(registry: &mut ToolRegistry, cfg: &NeutralToolsConf
                 sink: sink.clone(),
                 subagent: cfg.subagent_runtime.clone(),
                 coordinator_cfg: cfg.coordinator_config.clone(),
+                // Opt in: `builtin_tool_enabled["pool_org_ask"] = true`.
+                ask_enabled: cfg
+                    .builtin_tool_enabled
+                    .as_ref()
+                    .and_then(|m| m.get("pool_org_ask").copied())
+                    .unwrap_or(false),
             }));
         }
     }

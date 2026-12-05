@@ -99,3 +99,7 @@ other hosts have NOT been compiled against the change. Their owners must run the
 - Which hosts besides AgentZ use the pool at all? Pool callers in this checkout:
   `AgentZ/src-tauri/src/runtime/patrol.rs`, `runtime/workflow.rs`, `commands/botz.rs`.
 - Is the shared `todo_attempts` table acceptable for hosts that never write attempts?
+
+## Status of step 2 (attempt ledger)
+
+Implemented in v0.8.87: see the 0.8.87 entry in CHANGELOG.md for the table, the `attempt_id` check, the circuit breaker, `ask` and the stale-base guard. Hosts opt in to `ask` with `builtin_tool_enabled["pool_org_ask"]`; everything else is on by default and only adds rows and prompt lines.

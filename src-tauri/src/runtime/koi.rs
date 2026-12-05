@@ -294,6 +294,9 @@ async fn build_koi_registry(
         event_sink: Some(event_sink),
         pool_event_sink: Some(pool_event_sink),
         subagent_runtime: Some(subagent_runtime),
+        // Members may stop and ask the user a question (`pool_org action=ask`); the room shows
+        // it as a card with answer buttons. Off for every other agent.
+        builtin_tool_enabled: Some(std::collections::HashMap::from([("pool_org_ask".to_string(), true)])),
         ..Default::default()
     };
     register_neutral_into(&mut registry, &cfg);
