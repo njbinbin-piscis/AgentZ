@@ -5,6 +5,13 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.87] - 2026-12-06
+
+### Changed
+
+- **Bot home page** uses the same composer as rooms (model, skills and tools pickers, edit-agent shortcut) and the same Markdown and tool-trace transcript, including while a reply is streaming.
+- **Side panels** of the bot home and the room drawer were restyled: cards for memory, budget and routines, a budget meter, pill-style drawer tabs, bubble messages.
+- **Bot list** is ordered by the latest conversation in each bot's home thread, newest first; bots that never talked keep their order after the others.
 ## [1.0.86] - 2026-12-06
 
 ### Added
