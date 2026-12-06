@@ -284,6 +284,7 @@ export default function BotZWorkspace({ projectDir, onOpenLibrary }: BotZWorkspa
             agent={openBot}
             activity={botActivity(openBot)}
             onBack={() => setOpenBotId(null)}
+            onOpenLibrary={onOpenLibrary}
           />
         )}
         {view === "bots" && !openBot && (

@@ -74,7 +74,7 @@ interface Bubble {
   at: number;
 }
 
-interface LiveTurn {
+export interface LiveTurn {
   text: string;
   tools: ToolTraceItem[];
 }
@@ -103,7 +103,7 @@ function Segments({ text, tools }: { text: string; tools: ToolTraceItem[] }) {
   );
 }
 
-function SessionTranscript({ messages, live, sessionKey }: { messages: MessageDto[]; live?: LiveTurn; sessionKey?: string | null }) {
+export function SessionTranscript({ messages, live, sessionKey }: { messages: MessageDto[]; live?: LiveTurn; sessionKey?: string | null }) {
   const ref = useRef<HTMLDivElement>(null);
   // Opens / switches on the newest message; streamed tokens keep following
   // only while the user has not scrolled up to read history.
@@ -180,7 +180,7 @@ function mentionAt(text: string, caret: number): { start: number; query: string 
   return { start: caret - match[2].length - 1, query: match[2] };
 }
 
-function BotzComposer({
+export function BotzComposer({
   value,
   onChange,
   onSubmit,

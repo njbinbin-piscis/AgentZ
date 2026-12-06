@@ -1395,3 +1395,193 @@
   color: var(--danger, #d9534f);
   font-size: 11px;
 }
+
+/* ── Polish: bot home, side panel, room drawer ── */
+.botz-home-head {
+  padding: 10px 16px;
+  gap: 12px;
+  background: linear-gradient(180deg, rgba(124, 106, 247, 0.08), transparent);
+}
+.botz-home-head > button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.botz-home-head .botz-bot-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+.botz-home-main .botz-transcript {
+  padding: 16px max(16px, calc((100% - 760px) / 2));
+  gap: 14px;
+}
+.botz-home-main .botz-composer-hint:empty {
+  display: none;
+}
+.botz-home-main .agentz-composer-wrap,
+.botz-drawer .agentz-composer-wrap {
+  padding: 8px 12px 12px;
+}
+
+.botz-home-side {
+  width: min(380px, 40%);
+  padding: 14px;
+  gap: 12px;
+  background: var(--bg, #0e0e14);
+}
+.botz-home-side section {
+  padding: 12px;
+  border: 1px solid var(--border, #2a2a38);
+  border-radius: 12px;
+  background: var(--bg-secondary, #15151d);
+}
+.botz-home-side h4 {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  opacity: 0.9;
+}
+.botz-home-side h4::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 12px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--accent, #7c6af7);
+}
+.botz-home-side h4 {
+  justify-content: flex-start;
+}
+.botz-home-side h4 button {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  line-height: 1;
+}
+.botz-home-side button:hover:not(:disabled),
+.botz-home-head button:hover:not(:disabled) {
+  background: rgba(124, 106, 247, 0.14);
+  border-color: var(--accent, #7c6af7);
+}
+.botz-home-side button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.botz-home-side button.primary {
+  background: var(--accent, #7c6af7);
+  border-color: var(--accent, #7c6af7);
+  color: #fff;
+}
+.botz-home-side textarea:focus,
+.botz-home-side input:focus,
+.botz-home-side select:focus {
+  outline: none;
+  border-color: var(--accent, #7c6af7);
+}
+.botz-budget {
+  margin-top: 6px;
+}
+.botz-meter {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(127, 127, 127, 0.2);
+  overflow: hidden;
+}
+.botz-meter span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: #4caf50;
+  transition: width 0.3s ease;
+}
+.botz-meter span.warn {
+  background: #e0a030;
+}
+.botz-meter span.paused {
+  background: #e05a5a;
+}
+.botz-routine {
+  padding: 10px;
+  background: var(--bg, #0e0e14);
+  border-radius: 10px;
+}
+.botz-routine:last-child {
+  margin-bottom: 0;
+}
+
+.botz-drawer {
+  background: var(--bg, #0e0e14);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
+}
+.botz-drawer-head {
+  padding: 10px 12px;
+  background: var(--bg-secondary, #15151d);
+}
+.botz-drawer-tabs {
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(127, 127, 127, 0.12);
+}
+.botz-drawer-tabs button {
+  padding: 4px 12px;
+  border-radius: 8px;
+  opacity: 0.75;
+}
+.botz-drawer-tabs button:hover {
+  opacity: 1;
+}
+.botz-drawer-tabs button.active {
+  background: var(--accent, #7c6af7);
+  color: #fff;
+  opacity: 1;
+}
+.botz-drawer-who {
+  padding: 10px 12px;
+  background: linear-gradient(180deg, rgba(124, 106, 247, 0.08), transparent);
+}
+.botz-drawer-todos {
+  padding: 8px 12px;
+}
+.botz-drawer-todos button {
+  border-radius: 12px;
+  padding: 3px 10px;
+}
+.botz-drawer-todos button.active {
+  background: rgba(124, 106, 247, 0.18);
+}
+.botz-drawer .botz-transcript {
+  padding: 12px 14px;
+  gap: 12px;
+}
+.botz-msg.assistant {
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border, #2a2a38);
+  background: var(--bg-secondary, #15151d);
+}
+.botz-msg.user {
+  border-radius: 12px 12px 4px 12px;
+  background: rgba(124, 106, 247, 0.22);
+}
+.botz-handoff {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #2a2a38);
+  border-radius: 10px;
+  background: var(--bg-secondary, #15151d);
+}
+.botz-observe {
+  padding: 12px 14px 16px;
+}
+.botz-drawer-hint {
+  background: var(--bg-secondary, #15151d);
+}

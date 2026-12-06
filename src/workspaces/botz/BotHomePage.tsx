@@ -1,41 +1,49 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { chatCancel, getMessages, onChatEvent, type AgentEvent, type MessageDto } from "../../services/tauri/chat";
+import { upsertToolStep, truncateToolResultForUi } from "../../components/ToolTrace";
+import { BotzComposer, SessionTranscript, type LiveTurn } from "./RoomView";
+import { MemberAgentBar } from "./BotzComposerBar";
+import type { LibraryInitialState } from "../codez/resources/types";
 import type { AgentInfo } from "../../services/tauri/agents";
 import { botzGetBot, botzHomeDir, botzSaveBot, type BotProfile, type BotRoutine } from "../../services/tauri/botz";
-import Markdown from "../codez/Markdown";
 import Avatar from "./Avatar";
-import { useStickToBottom } from "../../hooks/useStickToBottom";
 import { budgetLevel, localDate, sendToBot, usageMonth, usageToday } from "./botRuntime";
 import type { Activity } from "./activity";
-
-const LIVE_LIMIT = 8000;
 
 function newRoutine(): BotRoutine {
   return { id: crypto.randomUUID(), name: "", prompt: "", kind: "daily", time: "09:00", minutes: 60, enabled: true };
 }
 
-export default function BotHome({ agent, activity, onBack }: { agent: AgentInfo; activity: Activity; onBack: () => void }) {
+export default function BotHome({
+  agent,
+  activity,
+  onBack,
+  onOpenLibrary,
+}: {
+  agent: AgentInfo;
+  activity: Activity;
+  onBack: () => void;
+  onOpenLibrary?: (initial?: LibraryInitialState) => void;
+}) {
   const { t, i18n } = useTranslation();
   const [profile, setProfile] = useState<BotProfile | null>(null);
   const [memoryDraft, setMemoryDraft] = useState("");
   const [messages, setMessages] = useState<MessageDto[]>([]);
-  const [live, setLive] = useState("");
+  const [live, setLive] = useState<LiveTurn>({ text: "", tools: [] });
+  const [homeDir, setHomeDir] = useState("");
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const homeDirRef = useRef<string | null>(null);
   const taskKeyRef = useRef<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // Opening a bot lands on its newest home message; live output keeps
-  // following only while the user has not scrolled up.
-  useStickToBottom(scrollRef, agent.id);
 
   const reload = useCallback(async () => {
     const p = await botzGetBot(agent.id);
     setProfile(p);
     setMemoryDraft(p.memory);
     homeDirRef.current ??= await botzHomeDir();
+    setHomeDir(homeDirRef.current);
     if (p.home_session_id) {
       try {
         setMessages(await getMessages(p.home_session_id, homeDirRef.current));
@@ -60,14 +68,21 @@ export default function BotHome({ agent, activity, onBack }: { agent: AgentInfo;
     onChatEvent((env) => {
       if (!sessionId || env.sessionId !== sessionId || env.channel !== "agent_event") return;
       const evt = env.payload as AgentEvent;
-      let chunk = "";
-      if (evt.type === "text_delta") chunk = evt.delta;
-      else if (evt.type === "tool_start") chunk = `\n▸ ${evt.name}\n`;
-      else if (evt.type === "done") {
-        setLive("");
+      if (evt.type === "done") {
+        setLive({ text: "", tools: [] });
         void reload();
+      } else if (evt.type === "text_delta") {
+        setLive((cur) => ({ ...cur, text: cur.text + evt.delta }));
+      } else if (evt.type === "tool_start") {
+        setLive((cur) => ({ ...cur, tools: upsertToolStep(cur.tools, evt, cur.text.length) }));
+      } else if (evt.type === "tool_end") {
+        setLive((cur) => ({
+          ...cur,
+          tools: cur.tools.map((x) =>
+            x.id === evt.id ? { ...x, status: evt.is_error ? "error" : "done", result: truncateToolResultForUi(evt.result) } : x,
+          ),
+        }));
       }
-      if (chunk) setLive((prev) => (prev + chunk).slice(-LIVE_LIMIT));
     }).then((fn) => (disposed ? fn() : (unlisten = fn)));
     return () => {
       disposed = true;
@@ -93,7 +108,7 @@ export default function BotHome({ agent, activity, onBack }: { agent: AgentInfo;
       else if (res.error === "busy") setError(t("botz.botBusy"));
       else if (res.error) setError(res.error);
       setBusy(false);
-      setLive("");
+      setLive({ text: "", tools: [] });
       await reload();
     },
     [agent.id, busy, i18n.language, reload, t],
@@ -116,63 +131,47 @@ export default function BotHome({ agent, activity, onBack }: { agent: AgentInfo;
             <div className="botz-bot-role">{agent.role || agent.description}</div>
           </div>
         </div>
-        <div className="botz-transcript" ref={scrollRef}>
-          {messages.length === 0 && !live && <div className="botz-empty">{t("botz.homeEmpty", { name: agent.name })}</div>}
-          {messages.map((m) => (
-            <div key={m.id} className={`botz-msg ${m.role}`}>
-              {m.content.trim() && <Markdown content={m.content.replace(/<memory>[\s\S]*?<\/memory>/gi, "").trim()} compact />}
-              {m.tools && m.tools.length > 0 && (
-                <div className="botz-msg-tools">
-                  {m.tools.map((tl) => (
-                    <span key={tl.id} className={tl.is_error ? "err" : ""}>
-                      ▸ {tl.name}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
-          {live && <pre className="botz-live">{live}</pre>}
-        </div>
+        {messages.length === 0 && !live.text && live.tools.length === 0 ? (
+          <div className="botz-transcript">
+            <div className="botz-empty">{t("botz.homeEmpty", { name: agent.name })}</div>
+          </div>
+        ) : (
+          <SessionTranscript
+            messages={messages.map((m) => ({ ...m, content: m.content.replace(/<memory>[\s\S]*?<\/memory>/gi, "").trim() }))}
+            live={live}
+            sessionKey={agent.id}
+          />
+        )}
         {error && (
           <div className="botz-error" onClick={() => setError(null)}>
             {error}
           </div>
         )}
-        <div className="botz-composer">
-          <textarea
-            value={input}
-            placeholder={t("botz.homePlaceholder", { name: agent.name })}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void send(input);
-              }
-            }}
-          />
-          {busy ? (
-            <button type="button" onClick={() => {
-              const key = taskKeyRef.current;
-              taskKeyRef.current = null;
-              if (key) void chatCancel(key);
-            }}>
-              {t("botz.stop")}
-            </button>
-          ) : (
-            <button type="button" disabled={!input.trim()} onClick={() => void send(input)}>
-              {t("botz.send")}
-            </button>
-          )}
-        </div>
+        <BotzComposer
+          value={input}
+          onChange={setInput}
+          onSubmit={() => void send(input)}
+          busy={busy}
+          onStop={() => {
+            const key = taskKeyRef.current;
+            taskKeyRef.current = null;
+            if (key) void chatCancel(key);
+          }}
+          placeholder={t("botz.homePlaceholder", { name: agent.name })}
+          canSend={Boolean(input.trim()) && !busy}
+          sendLabel={t("botz.send")}
+          stopLabel={t("botz.stop")}
+          hint=""
+          names={[]}
+          toolbar={homeDir ? <MemberAgentBar agent={agent} projectDir={homeDir} onOpenLibrary={onOpenLibrary} /> : undefined}
+        />
       </div>
-
       {profile && (
         <aside className="botz-home-side">
           <section>
             <h4>{t("botz.memory")}</h4>
             <textarea className="botz-memory" value={memoryDraft} onChange={(e) => setMemoryDraft(e.target.value)} placeholder={t("botz.memoryPlaceholder")} />
-            <button type="button" disabled={memoryDraft === profile.memory} onClick={() => void save({ ...profile, memory: memoryDraft })}>
+            <button type="button" className="primary" disabled={memoryDraft === profile.memory} onClick={() => void save({ ...profile, memory: memoryDraft })}>
               {t("botz.save")}
             </button>
           </section>
@@ -193,6 +192,14 @@ export default function BotHome({ agent, activity, onBack }: { agent: AgentInfo;
                   ` · ${Math.min(100, Math.round((usageToday(profile, today) / profile.daily_token_budget) * 100))}%`}
               </span>
             </div>
+            {profile.daily_token_budget > 0 && (
+              <div className="botz-meter" aria-hidden>
+                <span
+                  className={budgetLevel(profile, today)}
+                  style={{ width: `${Math.min(100, Math.round((usageToday(profile, today) / profile.daily_token_budget) * 100))}%` }}
+                />
+              </div>
+            )}
             <div className="botz-budget">
               <input
                 type="number"
