@@ -58,6 +58,7 @@ import BotZWorkspace from "./workspaces/botz";
 import BotRoutineRunner from "./workspaces/botz/BotRoutineRunner";
 import SettingsPanel from "./workspaces/codez/SettingsPanel";
 import { OPEN_SETTINGS_EVENT, SETTINGS_CLOSED_EVENT } from "./workspaces/codez/firstRun";
+import { LIBRARY_CLOSED_EVENT } from "./workspaces/botz/BotzComposerBar";
 import { modeShortcutLabel, modeShortcutTarget } from "./utils/modeShortcut";
 import ZLogo from "./components/ZLogo";
 import { browserCloseAll, browserCloseGuard, type PickedElement } from "./services/tauri/browser";
@@ -1230,7 +1231,13 @@ export default function App() {
               onOpenLocal={pickFolder}
               onBackToCodeZ={() => setMode("codez")}
             />
-            <BotZWorkspace projectDir={isRemoteDir(projectDir) ? null : projectDir} />
+            <BotZWorkspace
+              projectDir={isRemoteDir(projectDir) ? null : projectDir}
+              onOpenLibrary={(initial) => {
+                setLibraryInitial(initial ?? null);
+                setLibraryOpen(true);
+              }}
+            />
           </div>
         )}
       </main>
@@ -1250,6 +1257,7 @@ export default function App() {
           onClose={() => {
             setLibraryOpen(false);
             setLibraryInitial(null);
+            window.dispatchEvent(new CustomEvent(LIBRARY_CLOSED_EVENT));
           }}
         />
       )}

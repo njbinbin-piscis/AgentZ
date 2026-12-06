@@ -1,10 +1,11 @@
 /** Per-workspace model picker persistence (CodeZ vs WorkZ are independent). */
 
-export type ModelScope = "codez" | "workz";
+export type ModelScope = "codez" | "workz" | "botz";
 
 const STORAGE_KEYS: Record<ModelScope, string> = {
   codez: "agentz-codez-model-id",
   workz: "agentz-workz-model-id",
+  botz: "agentz-botz-model-id",
 };
 
 const LEGACY_KEY = "agentz-model-id";

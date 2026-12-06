@@ -16,11 +16,14 @@ import BotPicker from "./BotPicker";
 import RoomView from "./RoomView";
 import BotHome from "./BotHomePage";
 import type { Activity } from "./activity";
+import type { LibraryInitialState } from "../codez/resources/types";
 import "./botz.css";
 
 export interface BotZWorkspaceProps {
   /** Current project, offered as the default directory for a new room. */
   projectDir: string | null;
+  /** Open the resource library (agent editor, skills) over the app. */
+  onOpenLibrary?: (initial?: LibraryInitialState) => void;
 }
 
 type View = "bots" | "rooms";
@@ -120,7 +123,7 @@ function NewRoomForm({
   );
 }
 
-export default function BotZWorkspace({ projectDir }: BotZWorkspaceProps) {
+export default function BotZWorkspace({ projectDir, onOpenLibrary }: BotZWorkspaceProps) {
   const { t } = useTranslation();
   const [view, setView] = useState<View>("rooms");
   const [rooms, setRooms] = useState<BotzRoom[]>([]);
@@ -385,6 +388,7 @@ export default function BotZWorkspace({ projectDir }: BotZWorkspaceProps) {
               onRoomSynced={syncedRoom}
               focusKoi={focus?.roomId === r.id ? { koiId: focus.koiId, nonce: focus.nonce } : null}
               onActivity={onActivity}
+              onOpenLibrary={onOpenLibrary}
             />
           ))}
         </div>

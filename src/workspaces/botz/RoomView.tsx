@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { sendWhenGateFree } from "../workz/taskGate";
@@ -39,6 +39,8 @@ import BotPicker from "./BotPicker";
 import ReviewPanel from "./ReviewPanel";
 import TodoAttempts from "./TodoAttempts";
 import WorktreePanel from "./WorktreePanel";
+import { agentForMember, CoordinatorBar, MemberAgentBar, useCoordinatorChoices } from "./BotzComposerBar";
+import type { LibraryInitialState } from "../codez/resources/types";
 import { activityFromEvent, parentOf, unreadFor, deskGrid, koiIdFromSession, koiTaskSessionId, type Activity } from "./activity";
 
 const COORDINATOR = "__coordinator__";
@@ -59,6 +61,8 @@ export interface RoomViewProps {
   /** Room state changed server-side (pool / members); update without saving. */
   onRoomSynced: (room: BotzRoom) => void;
   active: boolean;
+  /** Open the resource library (agent editor, skills) over the app. */
+  onOpenLibrary?: (initial?: LibraryInitialState) => void;
   onRoomChange: (room: BotzRoom) => void;
   /** Desk to open when another view routes here (e.g. the bot roster). */
   focusKoi?: { koiId: string; nonce: number } | null;
@@ -188,6 +192,7 @@ function BotzComposer({
   stopLabel,
   hint,
   names,
+  toolbar,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -200,6 +205,8 @@ function BotzComposer({
   stopLabel: string;
   hint: string;
   names: string[];
+  /** Pickers shown in the footer, left of the hint. */
+  toolbar?: ReactNode;
 }) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(value.length);
@@ -267,6 +274,7 @@ function BotzComposer({
         )}
         <div className="agentz-composer-footer">
           <div className="agentz-composer-footer-left">
+            {toolbar}
             <span className="botz-composer-hint">{hint}</span>
           </div>
           <div className="agentz-composer-footer-right">
@@ -299,8 +307,9 @@ function BotzComposer({
   );
 }
 
-export default function RoomView({ room, agents, active, onRoomChange, onRoomSynced, focusKoi, onActivity }: RoomViewProps) {
+export default function RoomView({ room, agents, active, onRoomChange, onRoomSynced, focusKoi, onActivity, onOpenLibrary }: RoomViewProps) {
   const { t, i18n } = useTranslation();
+  const coordinator = useCoordinatorChoices();
   const [poolId, setPoolId] = useState<string | null>(room.pool_id ?? null);
   const [members, setMembers] = useState<PoolMember[]>([]);
   const [todos, setTodos] = useState<KoiTodo[]>([]);
@@ -682,6 +691,8 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
             sessionId,
             projectDir: room.dir,
             chatMode: "agent",
+            modelId: coordinator.modelId || null,
+            enabledSkills: coordinator.skills.length > 0 ? coordinator.skills : null,
             clearPlan: false,
             taskKey,
             sessionSource: SESSION_SOURCE_WORKZ_TEAM,
@@ -1059,6 +1070,15 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
                     stopLabel={t("botz.stop")}
                     hint={t("botz.composerHint")}
                     names={mentionNames}
+                    toolbar={
+                      <CoordinatorBar
+                        modelId={coordinator.modelId}
+                        onModelChange={coordinator.setModelId}
+                        skills={coordinator.skills}
+                        onSkillsChange={coordinator.setSkills}
+                        onOpenLibrary={onOpenLibrary}
+                      />
+                    }
                   />
                 ) : (
                   <BotzComposer
@@ -1071,6 +1091,13 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
                     stopLabel={t("botz.stop")}
                     hint={t("botz.composerHint")}
                     names={mentionNames}
+                    toolbar={
+                      <MemberAgentBar
+                        agent={deskMember ? agentForMember(agents, deskMember.koi_id, deskMember.name) : undefined}
+                        projectDir={room.dir}
+                        onOpenLibrary={onOpenLibrary}
+                      />
+                    }
                   />
                 )}
               </>
