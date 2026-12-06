@@ -609,6 +609,17 @@ export function useAssistantSession({
     [],
   );
 
+  // Drop selections that are not installed (a restored session or old saved choice can carry
+  // them); otherwise the skill count and the skills sent with a turn include invisible entries.
+  useEffect(() => {
+    if (!installedSkills.length) return;
+    const slugs = new Set(installedSkills.map((s) => s.slug));
+    setEnabledSkills((cur) => {
+      const clean = cur.filter((s, i) => slugs.has(s) && cur.indexOf(s) === i);
+      return clean.length === cur.length ? cur : clean;
+    });
+  }, [installedSkills, enabledSkills]);
+
   useEffect(() => {
     localStorage.setItem("agentz-enabled-skills", JSON.stringify(enabledSkills));
   }, [enabledSkills]);

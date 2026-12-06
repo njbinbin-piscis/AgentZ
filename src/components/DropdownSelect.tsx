@@ -233,7 +233,9 @@ export function DropdownMultiSelect({
     onChange(selected.includes(id) ? selected.filter((s) => s !== id) : [...selected, id]);
   };
 
-  const count = selected.length;
+  // A remembered id that is no longer an option (skill uninstalled or renamed) is not shown as
+  // checked, so it must not be counted either.
+  const count = options.length > 0 ? selected.filter((id) => options.some((o) => o.id === id)).length : selected.length;
 
   const popupNode = open ? (
     <div
