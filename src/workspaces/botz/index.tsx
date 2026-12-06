@@ -5,6 +5,8 @@ import { listAgents, type AgentInfo } from "../../services/tauri/agents";
 import { listTeams, type TeamInfo } from "../../services/tauri/teams";
 import {
   botzDeleteRoom,
+  botzHomeDir,
+  botzListBots,
   botzListRooms,
   botzSaveRoom,
   botzSetRoomMembers,
@@ -15,6 +17,8 @@ import Avatar from "./Avatar";
 import BotPicker from "./BotPicker";
 import RoomView from "./RoomView";
 import BotHome from "./BotHomePage";
+import { sortBotsByLastChat, timestampMs } from "./botRuntime";
+import { listSessions, SESSION_SOURCE_WORKZ } from "../../services/tauri/chat";
 import type { Activity } from "./activity";
 import type { LibraryInitialState } from "../codez/resources/types";
 import "./botz.css";
@@ -135,6 +139,33 @@ export default function BotZWorkspace({ projectDir, onOpenLibrary }: BotZWorkspa
   const [focus, setFocus] = useState<{ roomId: string; koiId: string; nonce: number } | null>(null);
   const [openBotId, setOpenBotId] = useState<string | null>(null);
   const openBot = agents.find((a) => a.id === openBotId) ?? null;
+  const [lastChat, setLastChat] = useState<Record<string, number>>({});
+
+  // Latest conversation per bot, read from each bot's home session. Refreshed whenever the
+  // roster is shown, so a bot you just talked to moves to the top.
+  useEffect(() => {
+    if (view !== "bots" || openBotId) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const [profiles, home] = await Promise.all([botzListBots(), botzHomeDir()]);
+        const sessions = await listSessions(home, [SESSION_SOURCE_WORKZ]);
+        const updated = new Map(sessions.filter((s) => s.message_count > 0).map((s) => [s.id, timestampMs(s.updated_at)]));
+        const next: Record<string, number> = {};
+        for (const p of profiles) {
+          const at = p.home_session_id ? updated.get(p.home_session_id) : undefined;
+          if (at) next[p.id] = at;
+        }
+        if (alive) setLastChat(next);
+      } catch {
+        // keep the previous order
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [view, openBotId, agents]);
+  const sortedAgents = useMemo(() => sortBotsByLastChat(agents, lastChat), [agents, lastChat]);
 
   useEffect(() => {
     void botzListRooms().then((rs) => {
@@ -295,7 +326,7 @@ export default function BotZWorkspace({ projectDir, onOpenLibrary }: BotZWorkspa
                 {joinError}
               </div>
             )}
-            {agents.map((a) => {
+            {sortedAgents.map((a) => {
               const act = botActivity(a);
               const inRooms = botRooms(a);
               return (

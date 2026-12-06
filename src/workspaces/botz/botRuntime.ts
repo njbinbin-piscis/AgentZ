@@ -174,3 +174,23 @@ export async function sendToBot(opts: {
     busyBots.delete(agentId);
   }
 }
+
+/** Time (ms) of an ISO or SQLite-style timestamp; 0 when unreadable. */
+export function timestampMs(value: string | null | undefined): number {
+  if (!value) return 0;
+  let s = value.trim();
+  if (!/[Zz]$/.test(s) && !/[+-]\d{2}:?\d{2}$/.test(s)) s = `${s.replace(" ", "T")}Z`;
+  const ms = new Date(s).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Bots with the most recent conversation first. Bots that never talked keep their
+ * original relative order after the others.
+ */
+export function sortBotsByLastChat<T extends { id: string }>(bots: T[], lastChat: Record<string, number>): T[] {
+  return bots
+    .map((bot, index) => ({ bot, index, at: lastChat[bot.id] ?? 0 }))
+    .sort((a, b) => b.at - a.at || a.index - b.index)
+    .map((x) => x.bot);
+}

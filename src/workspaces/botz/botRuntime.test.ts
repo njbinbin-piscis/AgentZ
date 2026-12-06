@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BotProfile, BotRoutine } from "../../services/tauri/botz";
-import { addUsage, buildBotPrompt, extractMemoryUpdate, isRoutineDue, overBudget } from "./botRuntime";
+import { addUsage, buildBotPrompt, extractMemoryUpdate, isRoutineDue, overBudget, sortBotsByLastChat, timestampMs } from "./botRuntime";
 
 const routine = (p: Partial<BotRoutine>): BotRoutine => ({
   id: "r",
@@ -76,5 +76,20 @@ describe("monthly budget", () => {
     p = _addUsage(p, "2026-10-27", 200);
     expect(_overBudget(p, "2026-10-28")).toBe(true);
     expect(_budgetLevel(p, "2026-11-01")).toBe("ok");
+  });
+});
+
+describe("bot roster order", () => {
+  it("puts the bot with the newest conversation first and keeps the rest in place", () => {
+    const bots = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }];
+    const sorted = sortBotsByLastChat(bots, { c: 300, b: 100 }).map((b) => b.id);
+    expect(sorted).toEqual(["c", "b", "a", "d"]);
+  });
+
+  it("reads SQLite and ISO timestamps as UTC", () => {
+    expect(timestampMs("2026-12-06 08:00:00")).toBe(Date.UTC(2026, 11, 6, 8));
+    expect(timestampMs("2026-12-06T08:00:00Z")).toBe(Date.UTC(2026, 11, 6, 8));
+    expect(timestampMs("garbage")).toBe(0);
+    expect(timestampMs(null)).toBe(0);
   });
 });
