@@ -235,7 +235,9 @@ export function DropdownMultiSelect({
 
   // A remembered id that is no longer an option (skill uninstalled or renamed) is not shown as
   // checked, so it must not be counted either.
-  const count = options.length > 0 ? selected.filter((id) => options.some((o) => o.id === id)).length : selected.length;
+  // With no options at all (skills not loaded or none installed) nothing is checked, so the
+  // count is 0 rather than the size of a remembered selection.
+  const count = selected.filter((id) => options.some((o) => o.id === id)).length;
 
   const popupNode = open ? (
     <div
