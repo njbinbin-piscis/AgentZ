@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { sendWhenGateFree } from "../workz/taskGate";
@@ -39,6 +39,7 @@ import BotPicker from "./BotPicker";
 import ReviewPanel from "./ReviewPanel";
 import TodoAttempts from "./TodoAttempts";
 import WorktreePanel from "./WorktreePanel";
+import { BotzComposer } from "./BotzComposer";
 import { agentForMember, CoordinatorBar, MemberAgentBar, useCoordinatorChoices } from "./BotzComposerBar";
 import type { LibraryInitialState } from "../codez/resources/types";
 import { activityFromEvent, parentOf, unreadFor, deskGrid, koiIdFromSession, koiTaskSessionId, type Activity } from "./activity";
@@ -172,139 +173,6 @@ function formatClock(iso: string): string {
   const d = new Date(dateStr);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function mentionAt(text: string, caret: number): { start: number; query: string } | null {
-  const match = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, caret));
-  if (!match) return null;
-  return { start: caret - match[2].length - 1, query: match[2] };
-}
-
-export function BotzComposer({
-  value,
-  onChange,
-  onSubmit,
-  busy,
-  onStop,
-  placeholder,
-  canSend,
-  sendLabel,
-  stopLabel,
-  hint,
-  names,
-  toolbar,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  onSubmit: () => void;
-  busy?: boolean;
-  onStop?: () => void;
-  placeholder: string;
-  canSend: boolean;
-  sendLabel: string;
-  stopLabel: string;
-  hint: string;
-  names: string[];
-  /** Pickers shown in the footer, left of the hint. */
-  toolbar?: ReactNode;
-}) {
-  const taRef = useRef<HTMLTextAreaElement>(null);
-  const [caret, setCaret] = useState(value.length);
-  const at = mentionAt(value, caret);
-  const matches = at
-    ? names.filter((name) => name.toLowerCase().includes(at.query.toLowerCase())).slice(0, 8)
-    : [];
-
-  useEffect(() => {
-    const ta = taRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 140)}px`;
-  }, [value]);
-
-  const pick = (name: string) => {
-    if (!at) return;
-    const next = `${value.slice(0, at.start)}@${name} ${value.slice(caret)}`;
-    const nextCaret = at.start + name.length + 2;
-    onChange(next);
-    setCaret(nextCaret);
-    requestAnimationFrame(() => {
-      const ta = taRef.current;
-      ta?.focus();
-      ta?.setSelectionRange(nextCaret, nextCaret);
-    });
-  };
-
-  return (
-    <div className="agentz-composer-wrap">
-      <div className={`agentz-composer${busy ? " is-busy" : ""}`}>
-        <textarea
-          ref={taRef}
-          className="agentz-composer-input"
-          value={value}
-          placeholder={placeholder}
-          rows={1}
-          onChange={(e) => {
-            onChange(e.target.value);
-            setCaret(e.target.selectionStart ?? e.target.value.length);
-          }}
-          onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? value.length)}
-          onClick={(e) => setCaret(e.currentTarget.selectionStart ?? value.length)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            if (matches.length > 0 && e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              pick(matches[0]);
-              return;
-            }
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              if (canSend) onSubmit();
-            }
-          }}
-        />
-        {matches.length > 0 && (
-          <div className="botz-mention-pop" role="listbox">
-            {matches.map((name) => (
-              <button key={name} type="button" onMouseDown={(e) => { e.preventDefault(); pick(name); }}>
-                @{name}
-              </button>
-            ))}
-          </div>
-        )}
-        <div className="agentz-composer-footer">
-          <div className="agentz-composer-footer-left">
-            {toolbar}
-            <span className="botz-composer-hint">{hint}</span>
-          </div>
-          <div className="agentz-composer-footer-right">
-            {busy && onStop ? (
-              <span className="agentz-composer-stop-wrap">
-                <span className="agentz-composer-stop-ring" aria-hidden />
-                <button type="button" className="agentz-composer-stop-icon" onClick={onStop} title={stopLabel}>
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor">
-                    <rect x="6" y="6" width="12" height="12" rx="1" />
-                  </svg>
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                className={`agentz-composer-send-icon${canSend ? " ready" : ""}`}
-                onClick={onSubmit}
-                disabled={!canSend}
-                title={sendLabel}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <path d="M12 19V5M5 12l7-7 7 7" />
-                </svg>
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 export default function RoomView({ room, agents, active, onRoomChange, onRoomSynced, focusKoi, onActivity, onOpenLibrary }: RoomViewProps) {
@@ -672,7 +540,9 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
     pendingRef.current.push({ sid: sessionId, msg: localMsg });
     setTranscript((prev) => [...prev, localMsg]);
     let prompt = text;
-    if (first) {
+    // A slash command only expands when it opens the prompt, so it is sent as typed; the
+    // turn still carries the team and pool ids.
+    if (first && !text.trimStart().startsWith("/")) {
       const org = room.org_spec?.trim();
       const orgSection = org
         ? `\n\nYour team operates under this organization contract (org_spec); every member assistant receives it too, so hold yourself and them to it:\n${org}`
@@ -1070,6 +940,8 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
                     stopLabel={t("botz.stop")}
                     hint={t("botz.composerHint")}
                     names={mentionNames}
+                    historyKey={`agentz-input-history-botz-${room.id}`}
+                    slashCommands
                     toolbar={
                       <CoordinatorBar
                         modelId={coordinator.modelId}
@@ -1091,6 +963,7 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
                     stopLabel={t("botz.stop")}
                     hint={t("botz.composerHint")}
                     names={mentionNames}
+                    historyKey={`agentz-input-history-botz-${room.id}-member`}
                     toolbar={
                       <MemberAgentBar
                         agent={deskMember ? agentForMember(agents, deskMember.koi_id, deskMember.name) : undefined}

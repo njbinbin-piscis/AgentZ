@@ -1585,3 +1585,6 @@
 .botz-drawer-hint {
   background: var(--bg-secondary, #15151d);
 }
+.botz-mention-pop button.active {
+  background: rgba(124, 106, 247, 0.22);
+}

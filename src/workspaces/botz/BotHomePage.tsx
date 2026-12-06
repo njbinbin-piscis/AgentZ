@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { chatCancel, getMessages, onChatEvent, type AgentEvent, type MessageDto } from "../../services/tauri/chat";
 import { upsertToolStep, truncateToolResultForUi } from "../../components/ToolTrace";
-import { BotzComposer, SessionTranscript, type LiveTurn } from "./RoomView";
+import { SessionTranscript, type LiveTurn } from "./RoomView";
+import { BotzComposer } from "./BotzComposer";
 import { MemberAgentBar } from "./BotzComposerBar";
 import type { LibraryInitialState } from "../codez/resources/types";
 import type { AgentInfo } from "../../services/tauri/agents";
@@ -163,6 +164,8 @@ export default function BotHome({
           stopLabel={t("botz.stop")}
           hint=""
           names={[]}
+          historyKey={`agentz-input-history-botz-bot-${agent.id}`}
+          slashCommands
           toolbar={homeDir ? <MemberAgentBar agent={agent} projectDir={homeDir} onOpenLibrary={onOpenLibrary} /> : undefined}
         />
       </div>

@@ -134,7 +134,8 @@ export async function sendToBot(opts: {
     const res = await sendWhenGateFree(
       () =>
         chatSend({
-          prompt: buildBotPrompt(profile.memory, text, routine?.name),
+          // A slash command only expands when it opens the prompt, so it skips the memory preamble.
+          prompt: !routine && text.trimStart().startsWith("/") ? text : buildBotPrompt(profile.memory, text, routine?.name),
           displayPrompt: routine ? `⏰ ${routine.name}\n${text}` : text,
           sessionId,
           projectDir: homeDir,
