@@ -5,6 +5,15 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.88] - 2026-12-07
+
+### Added
+
+- **BotZ composer completion and history.** The BotZ input completes `@` (room members, plus `@codebase` and `@graph` for the coordinator and the bot home page) and `/` commands (coordinator and bot home page), with ↑/↓ and Enter/Tab, and recalls earlier messages with ↑/↓ at the start or end of the text, like CodeZ and WorkZ. History is kept per room coordinator, per room member desk and per bot. A message that starts with `/` is sent as typed so the command expands, which means that turn skips the coordinator preamble or the bot's memory preamble.
+
+### Fixed
+
+- **Skill count in CodeZ.** The skills menu counted remembered selections that are no longer installed (for example after a skill was removed or renamed, restored with a session), so it showed `· 1` with nothing checked and `· 2` with one checked. The menu now counts only listed skills, and CodeZ drops selections that are not installed.
 ## [1.0.87] - 2026-12-06
 
 ### Changed
