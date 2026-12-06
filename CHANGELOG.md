@@ -5,6 +5,16 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.86] - 2026-12-06
+
+### Added
+
+- **BotZ composer pickers.** A member's desk now has model, skills and tools pickers in the composer, bound to the agent behind that member: changes are saved to the agent itself (the same manifest the resource panel edits) and apply from the member's next turn. An "Edit agent" button opens the agent editor in the resource library; the pickers refresh when it closes.
+- The coordinator's composer has model and skills pickers, remembered for BotZ and sent with each coordinator turn.
+
+### Notes
+
+- The tools picker edits the agent's enabled tools (`tools`). The agent's `tool_allowlist` still only restricts the agent when it runs as a delegated sub-agent, not as a room member; it is edited in the agent editor.
 ## [1.0.85] - 2026-12-06
 
 ### Added
