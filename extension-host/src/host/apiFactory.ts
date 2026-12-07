@@ -478,7 +478,13 @@ export function createApiFactory(services: Services) {
       if (targetUri) {
         await s.commands.executeCommand("vscode.open", targetUri.toString());
       }
-      return undefined;
+      // Extensions treat a falsy result as "could not open" and show a warning.
+      const opened =
+        typeof uriOrDoc === "object" && uriOrDoc !== null && "uri" in uriOrDoc
+          ? (uriOrDoc as { uri: types.Uri })
+          : s.documents.all().find((d: { uri?: types.Uri }) => d.uri?.toString() === targetUri?.toString()) ??
+            { uri: targetUri };
+      return wrapEditor(opened as { uri?: types.Uri });
     },
     showNotebookDocument: async (doc: unknown) => {
       const uri =

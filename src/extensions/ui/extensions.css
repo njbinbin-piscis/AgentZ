@@ -25,12 +25,12 @@
 .agentz-ext-toast.sev-0 { border-left-color: var(--error); }
 .agentz-ext-toast.sev-1 { border-left-color: var(--warning); }
 .agentz-ext-toast.sev-2 { border-left-color: var(--accent); }
-.agentz-ext-toast-row { display: flex; align-items: center; gap: 8px; }
+.agentz-ext-toast-row { display: flex; align-items: flex-start; gap: 8px; }
 .agentz-ext-toast-badge { font-size: 11px; opacity: 0.7; text-transform: uppercase; }
-.agentz-ext-toast-msg { flex: 1; }
+.agentz-ext-toast-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .agentz-ext-toast-x { background: none; border: none; color: inherit; cursor: pointer; opacity: 0.6; }
 .agentz-ext-toast-x:hover { opacity: 1; }
-.agentz-ext-toast-detail { margin-top: 6px; opacity: 0.8; font-size: 12px; }
+.agentz-ext-toast-detail { overflow-wrap: anywhere; word-break: break-word; margin-top: 6px; opacity: 0.8; font-size: 12px; }
 .agentz-ext-toast-actions { margin-top: 8px; display: flex; gap: 6px; }
 .agentz-ext-toast-actions button {
   background: var(--accent); border: none; color: #fff;
