@@ -109,6 +109,15 @@ export const ideApi = {
 
   gitInit: (projectDir: string) => invoke<void>("ide_git_init", { projectDir }),
 
+  gitIsInstalled: (projectDir?: string | null) =>
+    invoke<boolean>("ide_git_is_installed", { projectDir: projectDir ?? null }),
+
+  gitAddToGitignore: (projectDir: string, paths: string[]) =>
+    invoke<{ added: string[]; skipped: string[]; gitignore_path: string }>(
+      "ide_git_add_to_gitignore",
+      { projectDir, paths },
+    ),
+
   // ─── Terminal ────────────────────────────────────────────────────────
 
   terminalCreate: (

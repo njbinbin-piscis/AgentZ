@@ -605,7 +605,122 @@ mod remote_file_binding_tests {
     }
 }
 
-/// Perform file actions: create_file, create_dir, delete, rename.
+/// Resolve a path to canonical form even when trailing components do not yet exist.
+fn resolve_for_containment(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// True when `dst` is the same path as `src` or lies inside `src`.
+fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
+    let src_canon = resolve_for_containment(src);
+    let dst_canon = resolve_for_containment(dst);
+    dst_canon == src_canon || dst_canon.starts_with(&src_canon)
+}
+
+/// Pick a non-colliding sibling path when copying onto an existing target.
+///
+/// For `foo.ts` -> `foo copy.ts`, `foo copy 2.ts`, ...
+/// For directories, dotfiles (`.env`), or extensionless files -> `name copy`, `name copy 2`, ...
+fn pick_unique_copy_path(target: &Path, is_dir: bool) -> PathBuf {
+    if !target.exists() {
+        return target.to_path_buf();
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copy".to_string());
+
+    let (stem, ext) = if is_dir {
+        (file_name.as_str(), "")
+    } else if let Some(dot) = file_name.rfind('.') {
+        if dot > 0 {
+            (&file_name[..dot], &file_name[dot..])
+        } else {
+            (file_name.as_str(), "")
+        }
+    } else {
+        (file_name.as_str(), "")
+    };
+
+    for idx in 1u32..=10_000 {
+        let candidate_name = if idx == 1 {
+            format!("{stem} copy{ext}")
+        } else {
+            format!("{stem} copy {idx}{ext}")
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} copy-{}{ext}", uuid::Uuid::new_v4()))
+}
+
+/// Recursively copy a directory tree without following symlink loops.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect {}: {}", entry.path().display(), e))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_symlink() {
+            let link_target = std::fs::read_link(&from)
+                .map_err(|e| format!("Failed to read symlink {}: {}", from.display(), e))?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link_target, &to)
+                .map_err(|e| format!("Failed to copy symlink {}: {}", to.display(), e))?;
+            #[cfg(windows)]
+            {
+                let res = if from.is_dir() {
+                    std::os::windows::fs::symlink_dir(&link_target, &to)
+                } else {
+                    std::os::windows::fs::symlink_file(&link_target, &to)
+                };
+                if let Err(err) = res {
+                    // Unprivileged Windows users cannot create symlinks; fall back to copying content if file.
+                    if from.is_file() {
+                        std::fs::copy(&from, &to)
+                            .map_err(|e| format!("Failed to copy {}: {}", from.display(), e))?;
+                    } else {
+                        return Err(format!("Failed to copy symlink {}: {}", from.display(), err));
+                    }
+                }
+            }
+        } else if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("Failed to copy {}: {}", from.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Perform file actions: create_file, create_dir, delete, rename, move, copy.
 #[tauri::command]
 pub async fn ide_file_action(
     path: String,
@@ -615,6 +730,26 @@ pub async fn ide_file_action(
     if crate::remote::is_remote(&path) {
         let session = crate::remote::bind(&path).await?;
         let remote_path = &session.path;
+        if action == "copy" {
+            let target = new_path.ok_or("copy requires 'new_path' parameter")?;
+            let to = remote_rename_target(&session.authority, &target)?;
+            let v = session
+                .call(
+                    "exec",
+                    serde_json::json!({
+                        "command": "cp",
+                        "args": ["-R", remote_path, &to],
+                        "cwd": "/",
+                        "timeoutMs": 30_000,
+                    }),
+                )
+                .await?;
+            if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+                let stderr = v.get("stderr").and_then(|s| s.as_str()).unwrap_or_default();
+                return Err(format!("Remote copy failed: {}", stderr.trim()));
+            }
+            return Ok(());
+        }
         let (method, params) = match action.as_str() {
             "create_file" => (
                 "fs.writeFile",
@@ -625,8 +760,8 @@ pub async fn ide_file_action(
                 "fs.delete",
                 serde_json::json!({ "path": remote_path, "recursive": true }),
             ),
-            "rename" => {
-                let target = new_path.ok_or("rename requires 'new_path' parameter")?;
+            "rename" | "move" => {
+                let target = new_path.ok_or("rename/move requires 'new_path' parameter")?;
                 let to = remote_rename_target(&session.authority, &target)?;
                 (
                     "fs.rename",
@@ -657,9 +792,22 @@ pub async fn ide_file_action(
             .map_err(|e| format!("Failed to create directory: {}", e)),
         // Moved into `<project>/.agentz/trash`, never erased outright.
         "delete" => crate::safe_delete::move_to_trash(&file_path).map(|_| ()),
-        "rename" => {
-            let target = new_path.ok_or("rename requires 'new_path' parameter")?;
+        "rename" | "move" => {
+            let target = new_path.ok_or("rename/move requires 'new_path' parameter")?;
             let target_path = PathBuf::from(&target);
+            if !file_path.exists() {
+                return Err(format!("Source not found: {}", file_path.display()));
+            }
+            if file_path.is_dir() && is_same_or_descendant(&file_path, &target_path) {
+                let same_case_rename = action == "rename"
+                    && target_path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&file_path.to_string_lossy())
+                    && target_path.to_string_lossy() != file_path.to_string_lossy();
+                if !same_case_rename {
+                    return Err("Cannot move a directory into itself or a subdirectory".into());
+                }
+            }
             // `rename` silently replaces an existing file on Windows.
             let same_path_other_case = target_path
                 .to_string_lossy()
@@ -671,8 +819,57 @@ pub async fn ide_file_action(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create directories: {}", e))?;
             }
-            std::fs::rename(&file_path, &target_path)
-                .map_err(|e| format!("Failed to rename: {}", e))
+            match std::fs::rename(&file_path, &target_path) {
+                Ok(()) => Ok(()),
+                Err(rename_err) => {
+                    // Cross-device move fallback (e.g. moving across mount points).
+                    let src = file_path.clone();
+                    let dst = target_path.clone();
+                    if src.is_dir() {
+                        tokio::task::spawn_blocking(move || -> Result<(), String> {
+                            copy_dir_recursive(&src, &dst)?;
+                            std::fs::remove_dir_all(&src)
+                                .map_err(|e| format!("Failed to remove source after move: {}", e))
+                        })
+                        .await
+                        .map_err(|e| format!("Move task failed: {}", e))?
+                        .map_err(|_| format!("Failed to move: {}", rename_err))
+                    } else {
+                        Err(format!("Failed to rename: {}", rename_err))
+                    }
+                }
+            }
+        }
+        "copy" => {
+            let target = new_path.ok_or("copy requires 'new_path' parameter")?;
+            let target_path = PathBuf::from(&target);
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if !file_path.exists() {
+                    return Err(format!("Source not found: {}", file_path.display()));
+                }
+                let is_dir = file_path.is_dir();
+                // Allow copying onto the exact same path (auto-renamed to `name copy`),
+                // but forbid copying a directory into its own subdirectory.
+                let same_path = resolve_for_containment(&file_path)
+                    == resolve_for_containment(&target_path);
+                if is_dir && !same_path && is_same_or_descendant(&file_path, &target_path) {
+                    return Err("Cannot copy a directory into itself or a subdirectory".into());
+                }
+                let final_target = pick_unique_copy_path(&target_path, is_dir);
+                if let Some(parent) = final_target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create directories: {}", e))?;
+                }
+                if is_dir {
+                    copy_dir_recursive(&file_path, &final_target)
+                } else {
+                    std::fs::copy(&file_path, &final_target)
+                        .map(|_| ())
+                        .map_err(|e| format!("Failed to copy file: {}", e))
+                }
+            })
+            .await
+            .map_err(|e| format!("Copy task failed: {}", e))?
         }
         _ => Err(format!("Unknown action: {}", action)),
     }
@@ -1569,6 +1766,318 @@ pub async fn ide_git_init(project_dir: String) -> Result<(), String> {
         crate::remote::refresh_git_repos(&project_dir).await?;
     }
     Ok(())
+}
+
+/// Check whether `git` is installed and callable (locally, or on the remote host
+/// when `project_dir` is a remote workspace URI).
+#[tauri::command]
+pub async fn ide_git_is_installed(project_dir: Option<String>) -> Result<bool, String> {
+    if let Some(ref dir) = project_dir {
+        if crate::remote::is_remote(dir) {
+            let Ok(session) = crate::remote::bind(dir).await else {
+                return Ok(false);
+            };
+            let res = session
+                .call(
+                    "exec",
+                    serde_json::json!({
+                        "command": "git",
+                        "args": ["--version"],
+                        "cwd": session.path,
+                        "timeoutMs": 5_000,
+                    }),
+                )
+                .await;
+            return Ok(matches!(
+                res,
+                Ok(v) if v.get("code").and_then(|c| c.as_i64()) == Some(0)
+            ));
+        }
+    }
+    let output = timeout(
+        Duration::from_secs(5),
+        tokio_command("git")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+    Ok(matches!(output, Ok(Ok(status)) if status.success()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitIgnoreAddResult {
+    pub added: Vec<String>,
+    pub skipped: Vec<String>,
+    pub gitignore_path: String,
+}
+
+fn format_gitignore_entry(raw_rel: &str, is_dir: bool) -> Option<String> {
+    let mut norm = raw_rel.replace('\\', "/");
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    let trimmed = norm.trim().trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ".gitignore" {
+        return None;
+    }
+    if is_dir {
+        Some(format!("/{trimmed}/"))
+    } else {
+        Some(format!("/{trimmed}"))
+    }
+}
+
+fn gitignore_has_entry(existing: &str, entry: &str) -> bool {
+    let canonical = entry.trim().trim_start_matches('/').trim_end_matches('/');
+    existing.lines().any(|line| {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            return false;
+        }
+        l == entry
+            || l.trim_start_matches('/').trim_end_matches('/') == canonical
+    })
+}
+
+fn append_gitignore_entries(existing: &str, entries: &[String]) -> (String, Vec<String>, Vec<String>) {
+    let line_ending = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in entries {
+        if gitignore_has_entry(existing, entry) || added.iter().any(|a| a == entry) {
+            skipped.push(entry.clone());
+        } else {
+            added.push(entry.clone());
+        }
+    }
+    if added.is_empty() {
+        return (existing.to_string(), added, skipped);
+    }
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    for entry in &added {
+        out.push_str(entry);
+        out.push_str(line_ending);
+    }
+    (out, added, skipped)
+}
+
+/// Append one or more project-relative paths to `.gitignore` in the workspace root.
+///
+/// Entries with a trailing `/` (or whose on-disk path is a directory) are written
+/// with a trailing `/` so Git treats them as directory ignores. Existing entries
+/// are deduplicated without rewriting existing comments or formatting.
+#[tauri::command]
+pub async fn ide_git_add_to_gitignore(
+    project_dir: String,
+    paths: Vec<String>,
+) -> Result<GitIgnoreAddResult, String> {
+    if crate::remote::is_remote(&project_dir) {
+        let session = crate::remote::bind(&project_dir).await?;
+        let remote_gi = format!("{}/.gitignore", session.path.trim_end_matches('/'));
+        let entries: Vec<String> = paths
+            .iter()
+            .filter_map(|p| {
+                let is_dir = p.ends_with('/') || p.ends_with('\\');
+                format_gitignore_entry(p, is_dir)
+            })
+            .collect();
+        let existing = match session
+            .call("fs.readFile", serde_json::json!({ "path": &remote_gi }))
+            .await
+        {
+            Ok(v) => v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string(),
+            Err(_) => String::new(),
+        };
+        let (updated, added, skipped) = append_gitignore_entries(&existing, &entries);
+        if !added.is_empty() {
+            session
+                .call(
+                    "fs.writeFile",
+                    serde_json::json!({ "path": &remote_gi, "text": updated }),
+                )
+                .await?;
+        }
+        return Ok(GitIgnoreAddResult {
+            added,
+            skipped,
+            gitignore_path: ".gitignore".into(),
+        });
+    }
+
+    let workspace = PathBuf::from(&project_dir);
+    if !workspace.is_dir() {
+        return Err("project directory does not exist".into());
+    }
+    let entries: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            let explicit_dir = p.ends_with('/') || p.ends_with('\\');
+            let cleaned = p
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .to_string();
+            let is_dir = explicit_dir || workspace.join(&cleaned).is_dir();
+            format_gitignore_entry(p, is_dir)
+        })
+        .collect();
+
+    let gi_path = workspace.join(".gitignore");
+    let existing = if gi_path.exists() {
+        std::fs::read_to_string(&gi_path)
+            .map_err(|e| format!("Failed to read .gitignore: {}", e))?
+    } else {
+        String::new()
+    };
+    let (updated, added, skipped) = append_gitignore_entries(&existing, &entries);
+    if !added.is_empty() {
+        write_atomically(&gi_path, updated.as_bytes())
+            .map_err(|e| format!("Failed to write .gitignore: {}", e))?;
+    }
+    Ok(GitIgnoreAddResult {
+        added,
+        skipped,
+        gitignore_path: gi_path.to_string_lossy().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod file_tree_ops_tests {
+    use super::{ide_file_action, ide_git_add_to_gitignore};
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agentz-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn copy_recursively_copies_dirs_and_auto_renames_collisions() {
+        let root = scratch("copy");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("a.ts"), "hello").unwrap();
+        std::fs::write(src_dir.join("nested").join("b.ts"), "world").unwrap();
+
+        // Recursive dir copy into another folder
+        let dst_dir = root.join("dest").join("src");
+        ide_file_action(
+            src_dir.to_string_lossy().to_string(),
+            "copy".into(),
+            Some(dst_dir.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("copy dir");
+        assert_eq!(std::fs::read_to_string(dst_dir.join("a.ts")).unwrap(), "hello");
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("nested").join("b.ts")).unwrap(),
+            "world"
+        );
+
+        // Copying onto an existing file auto-generates `a copy.ts` then `a copy 2.ts`
+        let file = src_dir.join("a.ts");
+        ide_file_action(
+            file.to_string_lossy().to_string(),
+            "copy".into(),
+            Some(file.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("first duplicate");
+        assert!(src_dir.join("a copy.ts").is_file());
+
+        ide_file_action(
+            file.to_string_lossy().to_string(),
+            "copy".into(),
+            Some(file.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("second duplicate");
+        assert!(src_dir.join("a copy 2.ts").is_file());
+
+        // Copying a directory into its own subdirectory is refused
+        let err = ide_file_action(
+            src_dir.to_string_lossy().to_string(),
+            "copy".into(),
+            Some(src_dir.join("nested").join("src").to_string_lossy().to_string()),
+        )
+        .await
+        .expect_err("copy into descendant");
+        assert!(err.contains("subdirectory"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn move_moves_dir_recursively_and_rejects_self_or_existing() {
+        let root = scratch("move");
+        let dir_a = root.join("dir_a");
+        std::fs::create_dir_all(dir_a.join("sub")).unwrap();
+        std::fs::write(dir_a.join("sub").join("x.txt"), "42").unwrap();
+
+        // Refuses moving dir into its own child
+        let err = ide_file_action(
+            dir_a.to_string_lossy().to_string(),
+            "move".into(),
+            Some(dir_a.join("sub").join("dir_a").to_string_lossy().to_string()),
+        )
+        .await
+        .expect_err("move into descendant");
+        assert!(err.contains("subdirectory"), "{err}");
+
+        // Moves directory cleanly
+        let target = root.join("moved_dir");
+        ide_file_action(
+            dir_a.to_string_lossy().to_string(),
+            "move".into(),
+            Some(target.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("move dir");
+        assert!(!dir_a.exists());
+        assert_eq!(std::fs::read_to_string(target.join("sub").join("x.txt")).unwrap(), "42");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn add_to_gitignore_appends_files_and_dirs_and_deduplicates() {
+        let root = scratch("gitignore");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("secret.env"), "k=v").unwrap();
+        std::fs::write(root.join(".gitignore"), "# existing\n/secret.env\n").unwrap();
+
+        let res = ide_git_add_to_gitignore(
+            root.to_string_lossy().to_string(),
+            vec![
+                "secret.env".into(),
+                "logs".into(),
+                "src\\temp.log".into(),
+                ".gitignore".into(),
+            ],
+        )
+        .await
+        .expect("add to gitignore");
+
+        assert_eq!(res.added, vec!["/logs/", "/src/temp.log"]);
+        assert_eq!(res.skipped, vec!["/secret.env"]);
+        let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert_eq!(content, "# existing\n/secret.env\n/logs/\n/src/temp.log\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

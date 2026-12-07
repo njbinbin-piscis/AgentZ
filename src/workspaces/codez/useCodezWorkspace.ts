@@ -2,10 +2,21 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import {
   type FileTreeContextMenu,
+  type FileTreeClipboard,
   joinProjectPath,
   parentPathForCreate,
   defaultExplorerExpanded,
 } from "./FileTree";
+import {
+  basenameFromTreePath,
+  computeRangeSelection,
+  flattenVisiblePaths,
+  getParentDirNormalized,
+  isSameOrDescendantPath,
+  joinRelativePath,
+  normalizeTreePath,
+  pruneDescendantPaths,
+} from "./fileTreeUtils";
 import type { BottomTab } from "./BottomPanel";
 import type { PaletteMode } from "./CommandPalette";
 import * as monaco from "monaco-editor";
@@ -107,6 +118,7 @@ interface FileTreeHandle {
   deleteSelected?: () => void;
   renameActive?: () => void;
   startCreate?: (isDir: boolean, parentPathOverride?: string) => void;
+  resolveParentPath?: () => string | null;
 }
 
 function collectSelectedPaths(nodes: FileNode[], selected: Set<string>): string[] {
@@ -330,13 +342,40 @@ export function useCodezWorkspace({
   // Right-click context menu for tab headers
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenu | null>(null);
 
-  // File tree: selected paths (Ctrl/Cmd multi-select) + right-click menu.
+  // File tree: selected paths (Ctrl/Cmd/Shift multi-select), clipboard, git check + right-click menu.
   const [fileTreeSelection, setFileTreeSelection] = useState<Set<string>>(new Set());
+  const fileTreeAnchorRef = useRef<string | null>(null);
+  const [fileTreeClipboard, setFileTreeClipboard] = useState<FileTreeClipboard | null>(null);
+  const [gitInstalled, setGitInstalled] = useState(false);
   const [explorerExpanded, setExplorerExpanded] = useState<Set<string>>(new Set());
   const explorerExpandedInitRef = useRef(false);
   const [fileTreeContextMenu, setFileTreeContextMenu] = useState<FileTreeContextMenu | null>(null);
   const [remoteDialogOpen, setRemoteDialogOpen] = useState(false);
   const fileTreeRef = useRef<(HTMLDivElement & FileTreeHandle) | null>(null);
+
+  const fileTreeCutPaths = useMemo(
+    () =>
+      fileTreeClipboard?.mode === "cut"
+        ? new Set(fileTreeClipboard.paths)
+        : new Set<string>(),
+    [fileTreeClipboard],
+  );
+
+  // Detect whether `git` is installed (used to show/hide "Add to .gitignore").
+  useEffect(() => {
+    let cancelled = false;
+    ideApi
+      .gitIsInstalled(projectDir)
+      .then((installed) => {
+        if (!cancelled) setGitInstalled(Boolean(installed));
+      })
+      .catch(() => {
+        if (!cancelled) setGitInstalled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDir]);
 
   // Stable refs so keyboard shortcuts / beforeunload always read the latest
   // state without re-registering listeners on every render.
@@ -409,6 +448,8 @@ export function useCodezWorkspace({
       setReveal(null);
       setFileTree([]);
       setFileTreeSelection(new Set());
+      fileTreeAnchorRef.current = null;
+      setFileTreeClipboard(null);
       setExplorerExpanded(new Set());
       explorerExpandedInitRef.current = false;
       setBottomOpen(false);
@@ -424,6 +465,8 @@ export function useCodezWorkspace({
       setFileLoadError(null);
       setReveal(null);
       setFileTreeSelection(new Set());
+      fileTreeAnchorRef.current = null;
+      setFileTreeClipboard(null);
       setExplorerExpanded(new Set());
       explorerExpandedInitRef.current = false;
       setBottomOpen(false);
@@ -537,8 +580,8 @@ export function useCodezWorkspace({
 
   const fileTreeFocusPath = useMemo(() => {
     if (fileTreeSelection.size > 0) return [...fileTreeSelection][0];
-    return activeTabPath && !isRecoveryPath(activeTabPath) ? activeTabPath : null;
-  }, [fileTreeSelection, activeTabPath]);
+    return null;
+  }, [fileTreeSelection]);
 
   const switchSidebarTab = useCallback((tab: SidebarTab) => {
     if (sidebarTab === tab && !sidebarCollapsed) {
@@ -587,9 +630,12 @@ export function useCodezWorkspace({
 
   useEffect(() => {
     if (fileTree.length === 0 || explorerExpandedInitRef.current) return;
-    setExplorerExpanded(defaultExplorerExpanded(fileTree, fileTreeFocusPath));
+    const initialFocus =
+      fileTreeFocusPath ??
+      (activeTabPath && !isRecoveryPath(activeTabPath) ? activeTabPath : null);
+    setExplorerExpanded(defaultExplorerExpanded(fileTree, initialFocus));
     explorerExpandedInitRef.current = true;
-  }, [fileTree, fileTreeFocusPath]);
+  }, [fileTree, fileTreeFocusPath, activeTabPath]);
 
   const agentTurnBusyRef = useRef(agentTurnBusy);
   agentTurnBusyRef.current = agentTurnBusy;
@@ -1443,9 +1489,23 @@ export function useCodezWorkspace({
     [],
   );
 
-  // ─── File tree: multi-select + context menu ──────────────────────────
+  // ─── File tree: multi-select + clipboard + transfer + context menu ───
   const handleFileTreeSelect = useCallback(
-    (path: string, opts: { multi: boolean }) => {
+    (path: string, opts: { multi: boolean; range?: boolean }) => {
+      if (opts.range) {
+        const visible = flattenVisiblePaths(fileTree, explorerExpanded);
+        const rangePaths = computeRangeSelection(visible, fileTreeAnchorRef.current, path);
+        setFileTreeSelection((prev) => {
+          if (opts.multi) {
+            const next = new Set(prev);
+            for (const p of rangePaths) next.add(p);
+            return next;
+          }
+          return new Set(rangePaths);
+        });
+        return;
+      }
+      fileTreeAnchorRef.current = path;
       setFileTreeSelection((prev) => {
         if (opts.multi) {
           const next = new Set(prev);
@@ -1456,7 +1516,114 @@ export function useCodezWorkspace({
         return new Set([path]);
       });
     },
-    [],
+    [explorerExpanded, fileTree],
+  );
+
+  const clearFileTreeSelection = useCallback(() => {
+    fileTreeAnchorRef.current = null;
+    setFileTreeSelection(new Set());
+  }, []);
+
+  const transferFileTreePaths = useCallback(
+    async (sources: string[], targetDir: string, mode: "move" | "copy") => {
+      const dir = projectDirRef.current;
+      if (!dir || sources.length === 0) return;
+      const pruned = pruneDescendantPaths(sources);
+      const normTarget = normalizeTreePath(targetDir);
+      const failures: string[] = [];
+      const movedPairs: Array<{ oldPath: string; newPath: string }> = [];
+      const copiedPaths: string[] = [];
+
+      for (const src of pruned) {
+        const srcParent = getParentDirNormalized(src);
+        if (mode === "move" && srcParent === normTarget) {
+          continue;
+        }
+        if (isSameOrDescendantPath(src, normTarget)) {
+          failures.push(
+            `${src}: ${t("ide.cannotMoveIntoSelf") || "Cannot move or copy a folder into itself or a subfolder."}`,
+          );
+          continue;
+        }
+        const name = basenameFromTreePath(src);
+        const dstRel = joinRelativePath(targetDir, name);
+        const srcAbs = joinProjectPath(dir, src);
+        const dstAbs = joinProjectPath(dir, dstRel);
+        try {
+          await ideApi.fileAction(srcAbs, mode, dstAbs);
+          if (mode === "move") movedPairs.push({ oldPath: srcAbs, newPath: dstAbs });
+          else copiedPaths.push(dstAbs);
+        } catch (e) {
+          console.error(`FileTree ${mode} failed:`, srcAbs, "->", dstAbs, e);
+          failures.push(`${src}: ${e}`);
+        }
+      }
+
+      if (movedPairs.length > 0) {
+        extensionService.notifyFilesRenamed(movedPairs);
+      }
+      if (copiedPaths.length > 0) {
+        extensionService.notifyFilesCreated(copiedPaths);
+      }
+      if (targetDir) {
+        setExplorerExpanded((prev) => {
+          if (prev.has(targetDir)) return prev;
+          const next = new Set(prev);
+          next.add(targetDir);
+          return next;
+        });
+      }
+      if (failures.length > 0) {
+        window.alert(failures.join("\n"));
+      }
+      if (movedPairs.length > 0 || copiedPaths.length > 0) {
+        scheduleWorkspaceRefresh({ git: true, fileTree: true, force: true, delayMs: 0 });
+      }
+    },
+    [scheduleWorkspaceRefresh, t],
+  );
+
+  const cutFileTreePaths = useCallback((paths: string[]) => {
+    const cleaned = pruneDescendantPaths(paths).filter(Boolean);
+    if (cleaned.length === 0) return;
+    setFileTreeClipboard({ mode: "cut", paths: cleaned });
+  }, []);
+
+  const copyFileTreePaths = useCallback((paths: string[]) => {
+    const cleaned = pruneDescendantPaths(paths).filter(Boolean);
+    if (cleaned.length === 0) return;
+    setFileTreeClipboard({ mode: "copy", paths: cleaned });
+  }, []);
+
+  const pasteFileTree = useCallback(
+    async (targetDir: string) => {
+      if (!fileTreeClipboard || fileTreeClipboard.paths.length === 0) return;
+      const clip = fileTreeClipboard;
+      await transferFileTreePaths(
+        clip.paths,
+        targetDir,
+        clip.mode === "cut" ? "move" : "copy",
+      );
+      if (clip.mode === "cut") {
+        setFileTreeClipboard(null);
+      }
+    },
+    [fileTreeClipboard, transferFileTreePaths],
+  );
+
+  const addFileTreePathsToGitignore = useCallback(
+    async (paths: string[]) => {
+      const dir = projectDirRef.current;
+      if (!dir || paths.length === 0) return;
+      try {
+        await ideApi.gitAddToGitignore(dir, paths);
+        scheduleWorkspaceRefresh({ git: true, fileTree: true, force: true, delayMs: 0 });
+      } catch (e) {
+        console.error("Add to .gitignore failed:", e);
+        window.alert(String(e));
+      }
+    },
+    [scheduleWorkspaceRefresh],
   );
 
   const handleFileTreeContextMenu = useCallback(
@@ -1490,27 +1657,50 @@ export function useCodezWorkspace({
     };
   }, [fileTreeContextMenu]);
 
-  // ─── File tree keyboard shortcuts (Delete / F2) ───────────────────────
+  // ─── File tree keyboard shortcuts (Delete / F2 / Esc / Ctrl+X,C,V) ────
+  const fileTreeSelectionRef = useRef(fileTreeSelection);
+  fileTreeSelectionRef.current = fileTreeSelection;
+  const pasteFileTreeRef = useRef(pasteFileTree);
+  pasteFileTreeRef.current = pasteFileTree;
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      // Only when the file tree (or a child input inside it) has focus
+      // Only when the file tree (or a child inside it) has focus
       const el = fileTreeRef.current;
       if (!el) return;
       if (!el.contains(document.activeElement) && document.activeElement !== el) return;
       // Don't intercept when the user is typing in an inline create/rename input
       if ((document.activeElement as HTMLElement)?.tagName === "INPUT") return;
 
+      const mod = e.ctrlKey || e.metaKey;
       if (e.key === "Delete") {
         e.preventDefault();
         el.deleteSelected?.();
       } else if (e.key === "F2") {
         e.preventDefault();
         el.renameActive?.();
+      } else if (e.key === "Escape") {
+        clearFileTreeSelection();
+        setFileTreeClipboard((prev) => (prev?.mode === "cut" ? null : prev));
+      } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+        if (fileTreeSelectionRef.current.size > 0) {
+          e.preventDefault();
+          cutFileTreePaths([...fileTreeSelectionRef.current]);
+        }
+      } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "c") {
+        if (fileTreeSelectionRef.current.size > 0) {
+          e.preventDefault();
+          copyFileTreePaths([...fileTreeSelectionRef.current]);
+        }
+      } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        const target = el.resolveParentPath?.() ?? "";
+        void pasteFileTreeRef.current(target);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, []);
+  }, [clearFileTreeSelection, copyFileTreePaths, cutFileTreePaths]);
 
   // Dismiss context menu on outside click / escape / scroll
   useEffect(() => {
@@ -1616,6 +1806,6 @@ export function useCodezWorkspace({
   ]);
 
   return {
-    t, ideRef, sidebarTab, sidebarCollapsed, switchSidebarTab, gitModified, gitAdded, bottomOpen, setBottomOpen, sidebarWidth, fileTree, showHiddenFiles, toggleShowHiddenFiles, fileTreeFocusPath, fileTreeSelection, openFile, scheduleWorkspaceRefresh, handleFileTreeSelect, handleFileTreeContextMenu, fileTreeRef, explorerExpanded, setExplorerExpanded, revealInFile, openDiff, startSidebarResize, headerTabs, activeTabPath, setActiveTabPath, handleTabClose, saveFile, handleTabContextMenu, closeAllTabs, closeSavedTabs, closeOtherTabs, reloadTabFromDisk, tabContextMenu, setTabContextMenu, setRemoteDialogOpen, fileLoading, fileLoadError, setFileLoadError, browserRefreshSignal, agentBrowserAction, requestBrowserClose, openFileInBrowser, activeTab, reveal, handleEditorChange, setTabViewMode, activeTabPathRef, diskConflicts, handleViewConflictDiff, handleAcceptDiskConflict, handleKeepMineConflict, startBottomResize, bottomTab, setBottomTab, bottomHeight, openBottomPanel, openExtensionsSidebar, remoteDialogOpen, paletteOpen, setPaletteOpen, paletteMode, tabs, paletteCommands, fileTreeContextMenu, setFileTreeContextMenu, projectDirRef,
+    t, ideRef, sidebarTab, sidebarCollapsed, switchSidebarTab, gitModified, gitAdded, bottomOpen, setBottomOpen, sidebarWidth, fileTree, showHiddenFiles, toggleShowHiddenFiles, fileTreeFocusPath, fileTreeSelection, fileTreeClipboard, fileTreeCutPaths, gitInstalled, openFile, scheduleWorkspaceRefresh, handleFileTreeSelect, clearFileTreeSelection, transferFileTreePaths, cutFileTreePaths, copyFileTreePaths, pasteFileTree, addFileTreePathsToGitignore, handleFileTreeContextMenu, fileTreeRef, explorerExpanded, setExplorerExpanded, revealInFile, openDiff, startSidebarResize, headerTabs, activeTabPath, setActiveTabPath, handleTabClose, saveFile, handleTabContextMenu, closeAllTabs, closeSavedTabs, closeOtherTabs, reloadTabFromDisk, tabContextMenu, setTabContextMenu, setRemoteDialogOpen, fileLoading, fileLoadError, setFileLoadError, browserRefreshSignal, agentBrowserAction, requestBrowserClose, openFileInBrowser, activeTab, reveal, handleEditorChange, setTabViewMode, activeTabPathRef, diskConflicts, handleViewConflictDiff, handleAcceptDiskConflict, handleKeepMineConflict, startBottomResize, bottomTab, setBottomTab, bottomHeight, openBottomPanel, openExtensionsSidebar, remoteDialogOpen, paletteOpen, setPaletteOpen, paletteMode, tabs, paletteCommands, fileTreeContextMenu, setFileTreeContextMenu, projectDirRef,
   };
 }

@@ -373,6 +373,24 @@
   line-height: 1;
 }
 
+.file-tree-root {
+  flex: 1 0 auto;
+  min-height: 0;
+  padding-bottom: 48px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.file-tree-root.drop-target-root {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.file-tree-empty {
+  padding: 12px;
+  opacity: 0.5;
+  font-size: 12px;
+}
+
 .file-tree-item {
   display: flex;
   align-items: center;
@@ -384,6 +402,59 @@
   text-overflow: ellipsis;
   color: var(--text-primary);
   border-left: 2px solid transparent;
+}
+
+.file-tree-item.cut {
+  opacity: 0.45;
+}
+
+.file-tree-item.dragging {
+  opacity: 0.4;
+}
+
+.file-tree-item.drop-target {
+  background: var(--accent-dim);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
+
+.file-tree-drag-ghost {
+  position: fixed;
+  z-index: 100200;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 5px;
+  background: var(--bg-popup, #242432);
+  border: 1px solid var(--accent);
+  color: var(--text-primary);
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+
+.file-tree-drag-ghost.invalid {
+  border-color: var(--border);
+  opacity: 0.65;
+}
+
+.file-tree-drag-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.file-tree-drag-badge.copy {
+  background: var(--success, #22c55e);
+  color: #fff;
+}
+
+.file-tree-drag-badge.move {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
 }
 
 .file-tree-item:hover {

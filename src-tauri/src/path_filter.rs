@@ -124,8 +124,14 @@ pub fn is_ignored_tree_entry(name: &str, rel_path: &str, gitignore_patterns: &[S
         if name == p || rel_path.contains(p) {
             return true;
         }
-        if p.ends_with('/') && name == p.trim_end_matches('/') {
-            return true;
+        if p.ends_with('/') {
+            let dir_p = p.trim_end_matches('/');
+            if name == dir_p
+                || rel_path.ends_with(&format!("/{dir_p}"))
+                || rel_path.contains(&format!("/{dir_p}/"))
+            {
+                return true;
+            }
         }
         if p.starts_with('*') {
             let ext = p.trim_start_matches('*');

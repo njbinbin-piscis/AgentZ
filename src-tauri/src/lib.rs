@@ -196,6 +196,8 @@ pub fn run() {
             commands::ide::ide_git_checkout,
             commands::ide::ide_git_create_branch,
             commands::ide::ide_git_init,
+            commands::ide::ide_git_is_installed,
+            commands::ide::ide_git_add_to_gitignore,
             // terminal (PTY)
             commands::ide::ide_terminal_create,
             commands::ide::ide_terminal_write,

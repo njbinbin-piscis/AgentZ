@@ -220,6 +220,7 @@ export default function CodeZWorkspace(props: IDEProps) {
                     nodes={s.fileTree}
                     activePath={s.fileTreeFocusPath}
                     selectedPaths={s.fileTreeSelection}
+                    cutPaths={s.fileTreeCutPaths}
                     gitModified={s.gitModified}
                     gitAdded={s.gitAdded}
                     projectDir={projectDir}
@@ -230,7 +231,9 @@ export default function CodeZWorkspace(props: IDEProps) {
                     showHidden={s.showHiddenFiles}
                     onToggleShowHidden={s.toggleShowHiddenFiles}
                     onSelect={s.handleFileTreeSelect}
+                    onClearSelection={s.clearFileTreeSelection}
                     onContextMenu={s.handleFileTreeContextMenu}
+                    onTransferPaths={s.transferFileTreePaths}
                     containerRef={s.fileTreeRef}
                     expandedPaths={s.explorerExpanded}
                     onExpandedPathsChange={s.setExplorerExpanded}
@@ -471,6 +474,34 @@ export default function CodeZWorkspace(props: IDEProps) {
       {/* File tree right-click context menu */}
       {s.fileTreeContextMenu &&
         (() => {
+          const ctx = s.fileTreeContextMenu;
+          const hasClipboard = Boolean(s.fileTreeClipboard && s.fileTreeClipboard.paths.length > 0);
+          const actionPaths =
+            !ctx.isRoot &&
+            s.fileTreeSelection.size > 1 &&
+            s.fileTreeSelection.has(ctx.targetPath)
+              ? [...s.fileTreeSelection]
+              : ctx.targetPath
+                ? [ctx.targetPath]
+                : [];
+          const pasteTargetDir = ctx.isRoot
+            ? ""
+            : parentPathForCreate(ctx.targetPath, ctx.isDir);
+          const gitignorePaths =
+            !ctx.isRoot &&
+            s.fileTreeSelection.size > 1 &&
+            s.fileTreeSelection.has(ctx.targetPath)
+              ? collectSelectedPaths(s.fileTree, s.fileTreeSelection)
+              : ctx.targetPath
+                ? [
+                    ctx.isDir
+                      ? ctx.targetPath.endsWith("/")
+                        ? ctx.targetPath
+                        : `${ctx.targetPath}/`
+                      : ctx.targetPath,
+                  ]
+                : [];
+
           const menuNode = (
             <div
               ref={fileTreeMenuRef}
@@ -479,114 +510,181 @@ export default function CodeZWorkspace(props: IDEProps) {
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
             >
-              <button
-                onClick={() => {
-                  s.openFile(s.fileTreeContextMenu!.targetPath);
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.openFile") || "Open"}
-              </button>
-              {onSendToChat && (
-                <button
-                  onClick={() => {
-                    const paths =
-                      s.fileTreeSelection.size > 1 &&
-                      s.fileTreeSelection.has(s.fileTreeContextMenu!.targetPath)
-                        ? collectSelectedPaths(s.fileTree, s.fileTreeSelection)
-                        : [
-                            s.fileTreeContextMenu!.isDir
-                              ? s.fileTreeContextMenu!.targetPath.endsWith("/")
-                                ? s.fileTreeContextMenu!.targetPath
-                                : `${s.fileTreeContextMenu!.targetPath}/`
-                              : s.fileTreeContextMenu!.targetPath,
-                          ];
-                    if (paths.length > 0) onSendToChat(paths);
-                    s.setFileTreeContextMenu(null);
-                  }}
-                >
-                  {s.t("ide.sendToChat")}
-                </button>
+              {ctx.isRoot ? (
+                <>
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.startCreate?.(false, "");
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.newFile") || "New File"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.startCreate?.(true, "");
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.newFolder") || "New Folder"}
+                  </button>
+                  <div className="ide-tab-context-menu-sep" />
+                  <button
+                    disabled={!hasClipboard}
+                    onClick={() => {
+                      void s.pasteFileTree("");
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.pasteFile") || "Paste"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Ctrl+V</span>
+                  </button>
+                  <div className="ide-tab-context-menu-sep" />
+                  <button
+                    onClick={() => {
+                      s.scheduleWorkspaceRefresh({ git: true, fileTree: true, force: true, delayMs: 0 });
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.refresh") || "Refresh"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  {!ctx.isDir && (
+                    <button
+                      onClick={() => {
+                        s.openFile(ctx.targetPath);
+                        s.setFileTreeContextMenu(null);
+                      }}
+                    >
+                      {s.t("ide.openFile") || "Open"}
+                    </button>
+                  )}
+                  {onSendToChat && (
+                    <button
+                      onClick={() => {
+                        if (gitignorePaths.length > 0) onSendToChat(gitignorePaths);
+                        s.setFileTreeContextMenu(null);
+                      }}
+                    >
+                      {s.t("ide.sendToChat")}
+                    </button>
+                  )}
+                  {(!ctx.isDir || onSendToChat) && <div className="ide-tab-context-menu-sep" />}
+                  <button
+                    onClick={() => {
+                      s.cutFileTreePaths(actionPaths);
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.cutFile") || "Cut"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Ctrl+X</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      s.copyFileTreePaths(actionPaths);
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.copyFile") || "Copy"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Ctrl+C</span>
+                  </button>
+                  <button
+                    disabled={!hasClipboard}
+                    onClick={() => {
+                      void s.pasteFileTree(pasteTargetDir);
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.pasteFile") || "Paste"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Ctrl+V</span>
+                  </button>
+                  <div className="ide-tab-context-menu-sep" />
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.renameActive?.();
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.renameFile") || "Rename"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>F2</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.deleteSelected?.();
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.deleteFile") || "Delete"}{" "}
+                    <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Del</span>
+                  </button>
+                  <div className="ide-tab-context-menu-sep" />
+                  <button
+                    onClick={() => {
+                      const dir = s.projectDirRef.current;
+                      if (dir)
+                        navigator.clipboard
+                          .writeText(joinProjectPath(dir, ctx.targetPath))
+                          .catch(() => {});
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.copyPath") || "Copy Path"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(ctx.targetPath).catch(() => {});
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.copyRelPath") || "Copy Relative Path"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      const dir = s.projectDirRef.current;
+                      if (!dir) return;
+                      const abs = joinProjectPath(dir, ctx.targetPath);
+                      void revealInFolder(abs).catch((e: unknown) => {
+                        window.alert(String(e));
+                      });
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.revealInExplorer") || "Reveal in File Manager"}
+                  </button>
+                  <div className="ide-tab-context-menu-sep" />
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.startCreate?.(false, pasteTargetDir);
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.newFile") || "New File"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      s.fileTreeRef.current?.startCreate?.(true, pasteTargetDir);
+                      s.setFileTreeContextMenu(null);
+                    }}
+                  >
+                    {s.t("ide.newFolder") || "New Folder"}
+                  </button>
+                  {s.gitInstalled && (
+                    <>
+                      <div className="ide-tab-context-menu-sep" />
+                      <button
+                        onClick={() => {
+                          void s.addFileTreePathsToGitignore(gitignorePaths);
+                          s.setFileTreeContextMenu(null);
+                        }}
+                      >
+                        {s.t("ide.addToGitignore") || "Add to .gitignore"}
+                      </button>
+                    </>
+                  )}
+                </>
               )}
-              <button
-                onClick={() => {
-                  s.fileTreeRef.current?.renameActive?.();
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.renameFile") || "Rename"}{" "}
-                <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>F2</span>
-              </button>
-              <button
-                onClick={() => {
-                  s.fileTreeRef.current?.deleteSelected?.();
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.deleteFile") || "Delete"}{" "}
-                <span style={{ opacity: 0.5, fontSize: 11, marginLeft: 8 }}>Del</span>
-              </button>
-              <div className="ide-tab-context-menu-sep" />
-              <button
-                onClick={() => {
-                  const dir = s.projectDirRef.current;
-                  if (dir)
-                    navigator.clipboard
-                      .writeText(`${dir}/${s.fileTreeContextMenu!.targetPath}`)
-                      .catch(() => {});
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.copyPath") || "Copy Path"}
-              </button>
-              <button
-                onClick={() => {
-                  navigator.clipboard.writeText(s.fileTreeContextMenu!.targetPath).catch(() => {});
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.copyRelPath") || "Copy Relative Path"}
-              </button>
-              <button
-                onClick={() => {
-                  const dir = s.projectDirRef.current;
-                  if (!dir || !s.fileTreeContextMenu) return;
-                  const abs = joinProjectPath(dir, s.fileTreeContextMenu.targetPath);
-                  void revealInFolder(abs).catch((e: unknown) => {
-                    window.alert(String(e));
-                  });
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.revealInExplorer") || "Reveal in File Manager"}
-              </button>
-              <div className="ide-tab-context-menu-sep" />
-              <button
-                onClick={() => {
-                  if (!s.fileTreeContextMenu) return;
-                  const parent = parentPathForCreate(
-                    s.fileTreeContextMenu.targetPath,
-                    s.fileTreeContextMenu.isDir,
-                  );
-                  s.fileTreeRef.current?.startCreate?.(false, parent);
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.newFile") || "New File"}
-              </button>
-              <button
-                onClick={() => {
-                  if (!s.fileTreeContextMenu) return;
-                  const parent = parentPathForCreate(
-                    s.fileTreeContextMenu.targetPath,
-                    s.fileTreeContextMenu.isDir,
-                  );
-                  s.fileTreeRef.current?.startCreate?.(true, parent);
-                  s.setFileTreeContextMenu(null);
-                }}
-              >
-                {s.t("ide.newFolder") || "New Folder"}
-              </button>
             </div>
           );
           return canPortalToBody() ? createPortal(menuNode, document.body) : menuNode;

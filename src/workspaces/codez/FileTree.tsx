@@ -2,12 +2,18 @@ import {
   useState, useCallback, useRef, useEffect, useMemo, createContext, useContext,
   type Ref, type MutableRefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { ideApi } from "../../services/tauri/ide";
 import { confirmDialog } from "../../services/tauri/confirm";
 import { extensionService } from "../../extensions/extensionService";
 import type { FileNode } from "./types";
 import FileIcon from "./FileIcon";
+import {
+  arePathsInSameDirectory,
+  canDropInto,
+  normalizeTreePath,
+} from "./fileTreeUtils";
 
 /** Context for expand-all / collapse-all and per-node expanded state. */
 const ExpandedPathsCtx = createContext<{
@@ -49,10 +55,11 @@ export function defaultExplorerExpanded(
   };
   walk(nodes, 0);
   if (focusPath) {
-    const parts = focusPath.split("/");
+    const sep = focusPath.includes("\\") ? "\\" : "/";
+    const parts = focusPath.split(sep);
     let acc = "";
     for (let i = 0; i < parts.length - 1; i++) {
-      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      acc = acc ? `${acc}${sep}${parts[i]}` : parts[i];
       if (acc) set.add(acc);
     }
   }
@@ -63,17 +70,47 @@ export function defaultExplorerExpanded(
 export interface FileTreeContextMenu {
   x: number;
   y: number;
-  /** Path of the node that was right-clicked. May differ from the
-   *  current `activePath` (the primary selected node). */
+  /** Path of the node that was right-clicked (`""` when `isRoot` is true). */
   targetPath: string;
   isDir: boolean;
+  /** True when right-clicking empty space outside any tree node (project root). */
+  isRoot?: boolean;
 }
+
+export interface FileTreeClipboard {
+  mode: "cut" | "copy";
+  paths: string[];
+}
+
+interface ActiveDragState {
+  paths: string[];
+  primaryName: string;
+  x: number;
+  y: number;
+  copyMode: boolean;
+  /** Target directory (`""` = project root, `null` = outside tree or invalid). */
+  dropTargetDir: string | null;
+  dropValid: boolean;
+}
+
+interface PendingDragState {
+  startX: number;
+  startY: number;
+  paths: string[];
+  primaryName: string;
+  ctrlAtStart: boolean;
+}
+
+const DRAG_THRESHOLD_PX = 5;
+const HOVER_EXPAND_DELAY_MS = 600;
 
 interface FileTreeProps {
   nodes: FileNode[];
   activePath: string | null;
-  /** Set of all currently selected paths (Ctrl/Cmd multi-select). */
+  /** Set of all currently selected paths (Ctrl/Cmd/Shift multi-select). */
   selectedPaths: Set<string>;
+  /** Paths currently on the clipboard with mode="cut" (dimmed in tree). */
+  cutPaths?: ReadonlySet<string>;
   gitModified: Set<string>;
   gitAdded: Set<string>;
   projectDir: string | null;
@@ -82,8 +119,15 @@ interface FileTreeProps {
   /** Whether hidden/ignored entries (dot dirs, .gitignore'd, build dirs) are listed. */
   showHidden?: boolean;
   onToggleShowHidden?: () => void;
-  onSelect: (path: string, opts: { multi: boolean }) => void;
+  onSelect: (path: string, opts: { multi: boolean; range?: boolean }) => void;
+  onClearSelection?: () => void;
   onContextMenu: (menu: FileTreeContextMenu) => void;
+  /** Handle moving or copying dragged paths into `targetDir` (`""` = project root). */
+  onTransferPaths?: (
+    sources: string[],
+    targetDir: string,
+    mode: "move" | "copy",
+  ) => Promise<void> | void;
   /** Optional ref to the scrollable tree root (for context-menu actions). */
   containerRef?: Ref<HTMLDivElement>;
   /** Persisted set of expanded directory paths. */
@@ -111,7 +155,8 @@ export function joinProjectPath(projectDir: string, relativePath: string): strin
   const rel = relativePath.replace(/^[/\\]+/, "");
   if (!rel) return root;
   const sep = root.includes("\\") ? "\\" : "/";
-  return `${root}${sep}${rel}`;
+  const relWithSep = sep === "\\" ? rel.replace(/\//g, "\\") : rel.replace(/\\/g, "/");
+  return `${root}${sep}${relWithSep}`;
 }
 
 function basenameFromPath(path: string): string {
@@ -122,6 +167,7 @@ function basenameFromPath(path: string): string {
 
 /** Parent directory for inline create from a context-menu target. */
 export function parentPathForCreate(targetPath: string, isDir: boolean): string {
+  if (!targetPath) return "";
   if (isDir) return targetPath;
   const sep = targetPath.includes("\\") ? "\\" : "/";
   const lastSep = targetPath.lastIndexOf(sep);
@@ -174,6 +220,7 @@ function InlineInput({
     <div
       className={`file-tree-item file-tree-inline-input ${isDir ? "dir" : "file"}`}
       style={{ paddingLeft: 8 + depth * 12 }}
+      onClick={(e) => e.stopPropagation()}
     >
       <span className="icon">
         <FileIcon isDir={isDir} />
@@ -201,6 +248,7 @@ function TreeNode({
   node,
   activePath,
   selectedPaths,
+  cutPaths,
   gitModified,
   gitAdded,
   onFileClick,
@@ -214,14 +262,20 @@ function TreeNode({
   onStartRename,
   onCommitRename,
   onCancelRename,
+  canDragSelection,
+  draggingPaths,
+  dropTargetDirNorm,
+  didDragRef,
+  onNodePointerDown,
 }: {
   node: FileNode;
   activePath: string | null;
   selectedPaths: Set<string>;
+  cutPaths?: ReadonlySet<string>;
   gitModified: Set<string>;
   gitAdded: Set<string>;
   onFileClick: (node: FileNode) => void;
-  onSelect: (path: string, opts: { multi: boolean }) => void;
+  onSelect: (path: string, opts: { multi: boolean; range?: boolean }) => void;
   onContextMenu: (menu: FileTreeContextMenu) => void;
   depth: number;
   creating: CreatingState | null;
@@ -231,6 +285,11 @@ function TreeNode({
   onStartRename: (path: string) => void;
   onCommitRename: (name: string) => void;
   onCancelRename: () => void;
+  canDragSelection: boolean;
+  draggingPaths: ReadonlySet<string> | null;
+  dropTargetDirNorm: string | null;
+  didDragRef: MutableRefObject<boolean>;
+  onNodePointerDown: (node: FileNode, e: React.PointerEvent) => void;
 }) {
   const isCreateTarget = creating != null && creating.parentPath === node.path;
   const isRenaming = renaming?.path === node.path;
@@ -239,9 +298,15 @@ function TreeNode({
 
   const handleClick = useCallback(
     (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (didDragRef.current) {
+        didDragRef.current = false;
+        return;
+      }
       const multi = e.ctrlKey || e.metaKey;
-      onSelect(node.path, { multi });
-      if (!multi) {
+      const range = e.shiftKey;
+      onSelect(node.path, { multi, range });
+      if (!multi && !range) {
         if (node.is_dir) {
           togglePath(node.path);
         } else {
@@ -249,7 +314,7 @@ function TreeNode({
         }
       }
     },
-    [node, onFileClick, onSelect, togglePath],
+    [didDragRef, node, onFileClick, onSelect, togglePath],
   );
 
   const handleContextMenu = useCallback(
@@ -263,19 +328,38 @@ function TreeNode({
       }
       onContextMenu({ x: e.clientX, y: e.clientY, targetPath: node.path, isDir: node.is_dir });
     },
-    [node.path, selectedPaths, onSelect, onContextMenu],
+    [node.is_dir, node.path, selectedPaths, onSelect, onContextMenu],
+  );
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent) => {
+      if (isRenaming) return;
+      onNodePointerDown(node, e);
+    },
+    [isRenaming, node, onNodePointerDown],
   );
 
   const isActive = node.path === activePath;
   const isSelected = selectedPaths.has(node.path);
+  const isCut = cutPaths?.has(node.path) ?? false;
   const isModified = gitModified.has(node.path);
   const isAdded = gitAdded.has(node.path);
+  const isDraggingSource = draggingPaths?.has(node.path) ?? false;
+  const isDropTarget =
+    node.is_dir &&
+    dropTargetDirNorm !== null &&
+    dropTargetDirNorm !== "" &&
+    normalizeTreePath(node.path) === dropTargetDirNorm;
+  const dragDisabled = isSelected && selectedPaths.size > 1 && !canDragSelection;
 
   const classNames = [
     "file-tree-item",
     node.is_dir ? "dir" : "file",
     isActive ? "active" : "",
     isSelected && !isActive ? "selected" : "",
+    isCut ? "cut" : "",
+    isDraggingSource ? "dragging" : "",
+    isDropTarget ? "drop-target" : "",
     isModified ? "git-modified" : "",
     isAdded ? "git-added" : "",
   ]
@@ -287,8 +371,12 @@ function TreeNode({
       <div
         className={classNames}
         style={{ paddingLeft: 8 + depth * 12 }}
+        data-tree-path={node.path}
+        data-tree-is-dir={node.is_dir ? "true" : "false"}
+        data-drag-disabled={dragDisabled ? "true" : undefined}
         onClick={handleClick}
         onContextMenu={handleContextMenu}
+        onPointerDown={handlePointerDown}
         title={node.path}
       >
         <span className="icon">
@@ -300,6 +388,7 @@ function TreeNode({
             defaultValue={node.name}
             autoFocus
             onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
@@ -339,6 +428,7 @@ function TreeNode({
               node={child}
               activePath={activePath}
               selectedPaths={selectedPaths}
+              cutPaths={cutPaths}
               gitModified={gitModified}
               gitAdded={gitAdded}
               onFileClick={onFileClick}
@@ -352,6 +442,11 @@ function TreeNode({
               onStartRename={onStartRename}
               onCommitRename={onCommitRename}
               onCancelRename={onCancelRename}
+              canDragSelection={canDragSelection}
+              draggingPaths={draggingPaths}
+              dropTargetDirNorm={dropTargetDirNorm}
+              didDragRef={didDragRef}
+              onNodePointerDown={onNodePointerDown}
             />
           ))}
         </div>
@@ -366,6 +461,7 @@ export default function FileTree({
   nodes,
   activePath,
   selectedPaths,
+  cutPaths,
   gitModified,
   gitAdded,
   projectDir,
@@ -374,7 +470,9 @@ export default function FileTree({
   showHidden = false,
   onToggleShowHidden,
   onSelect,
+  onClearSelection,
   onContextMenu,
+  onTransferPaths,
   containerRef,
   expandedPaths,
   onExpandedPathsChange,
@@ -382,7 +480,29 @@ export default function FileTree({
   const { t } = useTranslation();
   const [creating, setCreating] = useState<CreatingState | null>(null);
   const [renaming, setRenaming] = useState<RenamingState | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const didDragRef = useRef(false);
+  const pendingDragRef = useRef<PendingDragState | null>(null);
+  const activeDragRef = useRef<ActiveDragState | null>(null);
+  activeDragRef.current = activeDrag;
+  const expandedPathsRef = useRef(expandedPaths);
+  expandedPathsRef.current = expandedPaths;
+  const onExpandedPathsChangeRef = useRef(onExpandedPathsChange);
+  onExpandedPathsChangeRef.current = onExpandedPathsChange;
+  const onTransferPathsRef = useRef(onTransferPaths);
+  onTransferPathsRef.current = onTransferPaths;
+  const hoverExpandRef = useRef<{ path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+
+  const canDragSelection = useMemo(
+    () => arePathsInSameDirectory([...selectedPaths]),
+    [selectedPaths],
+  );
+
+  const draggingPaths = useMemo(
+    () => (activeDrag ? new Set(activeDrag.paths) : null),
+    [activeDrag],
+  );
 
   const togglePath = useCallback(
     (path: string) => {
@@ -418,11 +538,12 @@ export default function FileTree({
     return null;
   }, []);
 
-  /** Parent dir for create: explorer selection first, then project root. */
+  /** Parent dir for create / paste: explorer selection if any, otherwise project root (`""`). */
   const resolveParentPath = useCallback((): string | null => {
     if (!projectDir) return null;
+    if (selectedPaths.size === 0) return "";
     const focusPath =
-      selectedPaths.size > 0 ? [...selectedPaths][0] : activePath;
+      activePath && selectedPaths.has(activePath) ? activePath : [...selectedPaths][0];
     if (!focusPath) return "";
     const selected = findNode(nodes, focusPath);
     if (!selected) return "";
@@ -476,27 +597,17 @@ export default function FileTree({
   // ── Rename ─────────────────────────────────────────────────────────
   const startRename = useCallback(
     (path: string) => {
-      const findNode = (nodes: FileNode[], p: string): FileNode | null => {
-        for (const n of nodes) {
-          if (n.path === p) return n;
-          if (n.children) {
-            const found = findNode(n.children, p);
-            if (found) return found;
-          }
-        }
-        return null;
-      };
       const node = findNode(nodes, path);
       if (!node) return;
       setRenaming({ path: node.path, name: node.name, isDir: !!node.is_dir });
     },
-    [nodes],
+    [findNode, nodes],
   );
 
   const commitRename = useCallback(
     async (newName: string) => {
       if (!renaming || !projectDir) return;
-      const sep = "/";
+      const sep = renaming.path.includes("\\") ? "\\" : "/";
       const lastSep = renaming.path.lastIndexOf(sep);
       const parent = lastSep > 0 ? renaming.path.substring(0, lastSep) : "";
       const newRel = parent ? `${parent}${sep}${newName}` : newName;
@@ -517,8 +628,201 @@ export default function FileTree({
 
   const cancelRename = useCallback(() => setRenaming(null), []);
 
+  // ── Pointer-based drag & drop (works across Tauri WebView2 / WKWebView / WebKitGTK) ──
+  const clearHoverExpand = useCallback(() => {
+    if (hoverExpandRef.current) {
+      clearTimeout(hoverExpandRef.current.timer);
+      hoverExpandRef.current = null;
+    }
+  }, []);
+
+  const hitTestDropTarget = useCallback((clientX: number, clientY: number): {
+    targetDir: string | null;
+    hoveredDirNodePath: string | null;
+  } => {
+    const rootEl = rootRef.current;
+    if (!rootEl || typeof document.elementFromPoint !== "function") {
+      return { targetDir: null, hoveredDirNodePath: null };
+    }
+    const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+    if (!el || !rootEl.contains(el)) {
+      return { targetDir: null, hoveredDirNodePath: null };
+    }
+    const itemEl = el.closest<HTMLElement>(".file-tree-item[data-tree-path]");
+    if (itemEl) {
+      const p = itemEl.dataset.treePath ?? "";
+      const isDir = itemEl.dataset.treeIsDir === "true";
+      if (isDir) {
+        return { targetDir: p, hoveredDirNodePath: p };
+      }
+      return { targetDir: parentPathForCreate(p, false), hoveredDirNodePath: null };
+    }
+    return { targetDir: "", hoveredDirNodePath: null };
+  }, []);
+
+  const onNodePointerDown = useCallback(
+    (node: FileNode, e: React.PointerEvent) => {
+      if (e.button !== 0 || !projectDir) return;
+      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      // Determine drag batch: if dragging a selected node in a multi-selection,
+      // drag the whole selection — unless selection spans different directories,
+      // in which case drag-and-drop is disabled.
+      let dragPaths: string[];
+      if (selectedPaths.has(node.path) && selectedPaths.size > 1) {
+        const sel = [...selectedPaths];
+        if (!arePathsInSameDirectory(sel)) {
+          return;
+        }
+        dragPaths = sel;
+      } else {
+        dragPaths = [node.path];
+      }
+      pendingDragRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        paths: dragPaths,
+        primaryName: node.name,
+        ctrlAtStart: e.ctrlKey,
+      };
+    },
+    [projectDir, selectedPaths],
+  );
+
+  useEffect(() => {
+    const scheduleAutoExpand = (hoveredDir: string | null, dragPaths: string[]) => {
+      if (
+        !hoveredDir ||
+        expandedPathsRef.current.has(hoveredDir) ||
+        dragPaths.includes(hoveredDir)
+      ) {
+        clearHoverExpand();
+        return;
+      }
+      if (hoverExpandRef.current?.path === hoveredDir) return;
+      clearHoverExpand();
+      const timer = setTimeout(() => {
+        const next = new Set(expandedPathsRef.current);
+        next.add(hoveredDir);
+        onExpandedPathsChangeRef.current(next);
+        hoverExpandRef.current = null;
+      }, HOVER_EXPAND_DELAY_MS);
+      hoverExpandRef.current = { path: hoveredDir, timer };
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const pending = pendingDragRef.current;
+      const current = activeDragRef.current;
+      if (!pending && !current) return;
+
+      let paths: string[];
+      let primaryName: string;
+      let copyMode: boolean;
+
+      if (!current && pending) {
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (dist < DRAG_THRESHOLD_PX) return;
+        didDragRef.current = true;
+        paths = pending.paths;
+        primaryName = pending.primaryName;
+        copyMode = e.ctrlKey || pending.ctrlAtStart;
+        pendingDragRef.current = null;
+      } else if (current) {
+        paths = current.paths;
+        primaryName = current.primaryName;
+        copyMode = e.ctrlKey;
+      } else {
+        return;
+      }
+
+      const { targetDir, hoveredDirNodePath } = hitTestDropTarget(e.clientX, e.clientY);
+      const dropValid =
+        targetDir !== null && canDropInto(paths, targetDir, copyMode);
+      scheduleAutoExpand(dropValid ? hoveredDirNodePath : null, paths);
+
+      setActiveDrag({
+        paths,
+        primaryName,
+        x: e.clientX,
+        y: e.clientY,
+        copyMode,
+        dropTargetDir: targetDir,
+        dropValid,
+      });
+    };
+
+    const finishDrag = (commit: boolean, ctrlAtUp?: boolean) => {
+      clearHoverExpand();
+      pendingDragRef.current = null;
+      const current = activeDragRef.current;
+      setActiveDrag(null);
+      if (current) {
+        // Keep `didDragRef` true for the synchronous trailing click event, then clear.
+        setTimeout(() => {
+          didDragRef.current = false;
+        }, 0);
+      }
+      if (!commit || !current) return;
+      const copyMode = ctrlAtUp !== undefined ? ctrlAtUp : current.copyMode;
+      if (
+        current.dropTargetDir !== null &&
+        canDropInto(current.paths, current.dropTargetDir, copyMode)
+      ) {
+        const target = current.dropTargetDir;
+        if (target) {
+          const next = new Set(expandedPathsRef.current);
+          next.add(target);
+          onExpandedPathsChangeRef.current(next);
+        }
+        void onTransferPathsRef.current?.(
+          current.paths,
+          target,
+          copyMode ? "copy" : "move",
+        );
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!pendingDragRef.current && !activeDragRef.current) return;
+      finishDrag(true, e.ctrlKey);
+    };
+
+    const onKeyChange = (e: KeyboardEvent) => {
+      const current = activeDragRef.current;
+      if (!current) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finishDrag(false);
+        return;
+      }
+      if (e.key === "Control" || e.ctrlKey !== current.copyMode) {
+        const copyMode = e.ctrlKey;
+        const dropValid =
+          current.dropTargetDir !== null &&
+          canDropInto(current.paths, current.dropTargetDir, copyMode);
+        setActiveDrag({ ...current, copyMode, dropValid });
+      }
+    };
+
+    const onBlur = () => finishDrag(false);
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onBlur);
+    window.addEventListener("keydown", onKeyChange);
+    window.addEventListener("keyup", onKeyChange);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      clearHoverExpand();
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onBlur);
+      window.removeEventListener("keydown", onKeyChange);
+      window.removeEventListener("keyup", onKeyChange);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [clearHoverExpand, hitTestDropTarget]);
+
   // ── Keyboard shortcuts (Delete / F2 / Ctrl+N / Ctrl+Shift+N) ────────
-  // Memoized list of selected node info so we can dispatch bulk deletes.
   const selectedNodeInfo = useMemo(() => {
     const info: Array<{ path: string; isDir: boolean }> = [];
     const walk = (list: FileNode[]) => {
@@ -531,9 +835,6 @@ export default function FileTree({
     return info;
   }, [nodes, selectedPaths]);
 
-  // We intentionally expose these to the parent through an imperative-style
-  // keyboard handler. The IDE attaches a global `keydown` listener and
-  // calls `deleteSelected()` / `renameActive()` via a ref.
   const deleteSelected = useCallback(async () => {
     if (selectedNodeInfo.length === 0 || !projectDir) return;
     const count = selectedNodeInfo.length;
@@ -577,8 +878,8 @@ export default function FileTree({
     startRename(activePath);
   }, [activePath, startRename]);
 
-  // Expose imperative-style methods on the root DOM node via dataset attrs
-  // so the IDE can call them from its own keydown handler.
+  // Expose imperative-style methods on the root DOM node so the IDE can call
+  // them from its own keydown handler and context menu.
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
@@ -586,7 +887,9 @@ export default function FileTree({
     (el as unknown as { renameActive?: () => void }).renameActive = renameActive;
     (el as unknown as { startCreate?: (isDir: boolean, parentPathOverride?: string) => void }).startCreate =
       startCreate;
-  }, [deleteSelected, renameActive, startCreate]);
+    (el as unknown as { resolveParentPath?: () => string | null }).resolveParentPath =
+      resolveParentPath;
+  }, [deleteSelected, renameActive, resolveParentPath, startCreate]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -598,7 +901,64 @@ export default function FileTree({
     }
   }, [containerRef, nodes.length, creating, renaming]);
 
+  const handleRootClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (didDragRef.current) {
+        didDragRef.current = false;
+        return;
+      }
+      if (!(e.target as HTMLElement).closest(".file-tree-item")) {
+        onClearSelection?.();
+      }
+    },
+    [onClearSelection],
+  );
+
+  const handleRootContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      if ((e.target as HTMLElement).closest(".file-tree-item")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClearSelection?.();
+      onContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        targetPath: "",
+        isDir: true,
+        isRoot: true,
+      });
+    },
+    [onClearSelection, onContextMenu],
+  );
+
   const isRootCreate = creating && creating.parentPath === "";
+  const dropTargetDirNorm =
+    activeDrag && activeDrag.dropValid && activeDrag.dropTargetDir !== null
+      ? normalizeTreePath(activeDrag.dropTargetDir)
+      : null;
+  const isRootDropTarget = dropTargetDirNorm === "";
+
+  const dragGhost =
+    activeDrag && typeof document !== "undefined" && document.body
+      ? createPortal(
+          <div
+            className={`file-tree-drag-ghost${activeDrag.dropValid ? "" : " invalid"}`}
+            style={{ left: activeDrag.x + 14, top: activeDrag.y + 14 }}
+          >
+            <span className="file-tree-drag-label">
+              {activeDrag.paths.length > 1
+                ? t("ide.dragItemsCount", { count: activeDrag.paths.length })
+                : activeDrag.primaryName}
+            </span>
+            <span className={`file-tree-drag-badge ${activeDrag.copyMode ? "copy" : "move"}`}>
+              {activeDrag.copyMode
+                ? `+ ${t("ide.dragCopyBadge")}`
+                : t("ide.dragMoveBadge")}
+            </span>
+          </div>,
+          document.body,
+        )
+      : null;
 
   return (
     <>
@@ -664,13 +1024,14 @@ export default function FileTree({
           </button>
         </div>
       </div>
-      {nodes.length === 0 && !creating ? (
-        <div style={{ padding: 12, opacity: 0.5, fontSize: 12 }}>
-          {t("ide.noFiles") || "No files found"}
-        </div>
-      ) : (
-        <div className="file-tree-root" ref={rootRef} tabIndex={0}>
-          <ExpandedPathsCtx.Provider value={expandCtxValue}>
+      <div
+        className={`file-tree-root${isRootDropTarget ? " drop-target-root" : ""}`}
+        ref={rootRef}
+        tabIndex={0}
+        onClick={handleRootClick}
+        onContextMenu={handleRootContextMenu}
+      >
+        <ExpandedPathsCtx.Provider value={expandCtxValue}>
           {isRootCreate && (
             <InlineInput
               depth={0}
@@ -679,30 +1040,42 @@ export default function FileTree({
               onCancel={cancelCreate}
             />
           )}
-          {nodes.map((node) => (
-            <TreeNode
-              key={node.path}
-              node={node}
-              activePath={activePath}
-              selectedPaths={selectedPaths}
-              gitModified={gitModified}
-              gitAdded={gitAdded}
-              onFileClick={onFileClick}
-              onSelect={onSelect}
-              onContextMenu={onContextMenu}
-              depth={0}
-              creating={creating}
-              renaming={renaming}
-              onCommitCreate={commitCreate}
-              onCancelCreate={cancelCreate}
-              onStartRename={startRename}
-              onCommitRename={commitRename}
-              onCancelRename={cancelRename}
-            />
-          ))}
-          </ExpandedPathsCtx.Provider>
-        </div>
-      )}
+          {nodes.length === 0 && !creating ? (
+            <div className="file-tree-empty">
+              {t("ide.noFiles") || "No files found"}
+            </div>
+          ) : (
+            nodes.map((node) => (
+              <TreeNode
+                key={node.path}
+                node={node}
+                activePath={activePath}
+                selectedPaths={selectedPaths}
+                cutPaths={cutPaths}
+                gitModified={gitModified}
+                gitAdded={gitAdded}
+                onFileClick={onFileClick}
+                onSelect={onSelect}
+                onContextMenu={onContextMenu}
+                depth={0}
+                creating={creating}
+                renaming={renaming}
+                onCommitCreate={commitCreate}
+                onCancelCreate={cancelCreate}
+                onStartRename={startRename}
+                onCommitRename={commitRename}
+                onCancelRename={cancelRename}
+                canDragSelection={canDragSelection}
+                draggingPaths={draggingPaths}
+                dropTargetDirNorm={dropTargetDirNorm}
+                didDragRef={didDragRef}
+                onNodePointerDown={onNodePointerDown}
+              />
+            ))
+          )}
+        </ExpandedPathsCtx.Provider>
+      </div>
+      {dragGhost}
     </>
   );
 }
