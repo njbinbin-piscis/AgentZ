@@ -5,6 +5,19 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.89] - 2026-12-07
+
+### Added
+
+- **CodeZ file tree root creation and empty-space deselection.** Clicking empty space outside tree nodes (or pressing `Esc`) clears the selection; clicking New File or New Folder with no selection creates the entry at the project root. Right-clicking empty space opens a project-root context menu (New File, New Folder, Paste, Refresh).
+- **CodeZ file tree multi-select and drag-and-drop.** Added `Shift` range multi-selection alongside `Ctrl/Cmd` multi-selection. Dragging files or folders moves them (recursively for directories); holding `Ctrl` copies them (recursively for directories, auto-renaming collisions). Drag-and-drop is disabled when a multi-selection spans multiple directories.
+- **CodeZ file tree context menu and `.gitignore`.** Added Cut (`Ctrl+X`), Copy (`Ctrl+C`), and Paste (`Ctrl+V`) to the context menu and keyboard shortcuts. When `git` is detected as installed, added **Add to .gitignore** (supports single and multi-selected files and directories, deduplicates existing rules, and updates explorer ignore matching for nested directory rules). All new UI strings are internationalized (`en`, `zh`).
+
+### Fixed
+
+- **Extension host `showTextDocument` false warning and toast overflow.** `vscode.window.showTextDocument` now returns a wrapped text editor instead of `undefined`, eliminating spurious "Could not open file" warnings from extensions such as PyDev. Long paths in extension notification toasts now wrap within the bubble instead of overflowing.
+- **Skill count edge case.** When no skills are listed yet, `DropdownMultiSelect` computes a count of 0 rather than displaying a remembered selection count.
+
 ## [1.0.88] - 2026-12-07
 
 ### Added
