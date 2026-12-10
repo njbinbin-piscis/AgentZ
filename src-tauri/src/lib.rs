@@ -524,6 +524,18 @@ pub fn run() {
             commands::workspace::workspace_close_ack,
             commands::workspace::project_lock_acquire,
             commands::workspace::project_lock_release,
+            // AgentZ Native Plugin Framework (v1)
+            commands::native_plugins::native_plugin_list,
+            commands::native_plugins::native_plugin_install,
+            commands::native_plugins::native_plugin_uninstall,
+            commands::native_plugins::native_plugin_set_enabled,
+            commands::native_plugins::native_plugin_set_permissions,
+            commands::native_plugins::native_plugin_read_ui_entry,
+            commands::native_plugins::native_plugin_workspace_list,
+            commands::native_plugins::native_plugin_workspace_read,
+            commands::native_plugins::native_plugin_run_job,
+            commands::native_plugins::native_plugin_cancel_job,
+            commands::native_plugins::native_plugin_apply_artifact,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the AgentZ desktop application")

@@ -1,0 +1,77 @@
+{
+  "title": "Order Status Capability Model",
+  "description": "Sample AgentZ Native Plugin document connecting business ontology, API contract, service code, and schema evidence.",
+  "nodes": [
+    {
+      "id": "entity:order",
+      "label": "Order",
+      "kind": "entity",
+      "subtitle": "Business concept: order lifecycle",
+      "status": "confirmed",
+      "x": 40,
+      "y": 60
+    },
+    {
+      "id": "api:get_order_status",
+      "label": "GET /orders/{id}",
+      "kind": "api",
+      "subtitle": "Public status query endpoint",
+      "status": "confirmed",
+      "x": 300,
+      "y": 60,
+      "sourceLocation": {
+        "path": "src-tauri/src/commands/native_plugins.rs",
+        "line": 1
+      }
+    },
+    {
+      "id": "service:order_service",
+      "label": "OrderService.getStatus",
+      "kind": "service",
+      "subtitle": "Enforces tenant authorization",
+      "status": "confirmed",
+      "x": 560,
+      "y": 60,
+      "sourceLocation": {
+        "path": "src/plugins/NativePluginEditorHost.tsx",
+        "line": 1
+      }
+    },
+    {
+      "id": "db:orders_table",
+      "label": "orders(id, status)",
+      "kind": "database",
+      "subtitle": "Read-only schema evidence",
+      "status": "candidate",
+      "x": 300,
+      "y": 210,
+      "sourceLocation": {
+        "path": "src/plugins/types.ts",
+        "line": 1
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "from": "entity:order",
+      "to": "api:get_order_status",
+      "label": "queried_by",
+      "kind": "maps_to"
+    },
+    {
+      "id": "e2",
+      "from": "api:get_order_status",
+      "to": "service:order_service",
+      "label": "handled_by",
+      "kind": "invokes"
+    },
+    {
+      "id": "e3",
+      "from": "service:order_service",
+      "to": "db:orders_table",
+      "label": "reads_schema",
+      "kind": "depends"
+    }
+  ]
+}

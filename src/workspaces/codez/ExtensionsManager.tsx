@@ -28,6 +28,7 @@ import { languageRegistry } from "../../extensions/languageRegistry";
 import { customEditorRegistry } from "../../extensions/customEditorRegistry";
 import { applyTextMateToMonaco } from "../../extensions/textmate";
 import CompatIcon from "./CompatIcon";
+import NativePluginsManager from "../../plugins/NativePluginsManager";
 import "./ExtensionsPanel.css";
 
 const STORAGE_KEY = ACTIVE_EDITOR_THEME_KEY;
@@ -47,6 +48,7 @@ interface ExtensionsManagerProps {
 export default function ExtensionsManager({ projectDir = null }: ExtensionsManagerProps) {
   const { t: tr } = useTranslation();
   const monaco = useMonaco();
+  const [extTab, setExtTab] = useState<"vscode" | "native">("vscode");
   const [extensions, setExtensions] = useState<VsixManifest[]>(() => loadExtensions());
   const [activeTheme, setActiveTheme] = useState<string>(themeStore.getSnapshot());
   const [error, setError] = useState<string | null>(null);
@@ -358,8 +360,29 @@ export default function ExtensionsManager({ projectDir = null }: ExtensionsManag
 
   return (
     <div className="agentz-ext-manager">
-      {error && <div className="agentz-ext-error">{error}</div>}
-      {hostMsg && <div className="agentz-ext-host-msg">{hostMsg}</div>}
+      <div className="azp-ext-tabs">
+        <button
+          type="button"
+          className={`azp-ext-tab${extTab === "vscode" ? " active" : ""}`}
+          onClick={() => setExtTab("vscode")}
+        >
+          {tr("nativePlugins.tabVsCode")}
+        </button>
+        <button
+          type="button"
+          className={`azp-ext-tab${extTab === "native" ? " active" : ""}`}
+          onClick={() => setExtTab("native")}
+        >
+          {tr("nativePlugins.tabNative")}
+        </button>
+      </div>
+
+      {extTab === "native" ? (
+        <NativePluginsManager />
+      ) : (
+        <>
+          {error && <div className="agentz-ext-error">{error}</div>}
+          {hostMsg && <div className="agentz-ext-host-msg">{hostMsg}</div>}
 
       {/* ── Open VSX marketplace (primary) ─────────────────────────────── */}
       <div className="agentz-ext-marketplace">
@@ -668,6 +691,8 @@ export default function ExtensionsManager({ projectDir = null }: ExtensionsManag
           ))}
         </div>
       </details>
+        </>
+      )}
     </div>
   );
 }

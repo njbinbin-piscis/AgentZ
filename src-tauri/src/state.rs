@@ -21,6 +21,7 @@ use crate::browser::BrowserManager;
 use crate::commands::dap::DapManager;
 use crate::commands::ext_host::ExtHostManager;
 use crate::commands::ide::TerminalRegistry;
+use crate::commands::native_plugins::NativePluginJobManager;
 use crate::gateway::GatewayManager;
 use crate::lsp::manager::LspManager;
 
@@ -82,6 +83,8 @@ pub struct AppState {
     pub terminal_snippets: Arc<Mutex<HashMap<String, String>>>,
     /// Per-panel filesystem roots used only by the isolated extension webview protocol.
     pub webview_resource_roots: Arc<std::sync::Mutex<HashMap<String, Vec<PathBuf>>>>,
+    /// Active cancellation handles for AgentZ native plugin worker jobs.
+    pub native_plugin_jobs: Arc<NativePluginJobManager>,
     /// IM gateway manager (Phase 0A "assistants"): registers Feishu / WeCom /
     /// DingTalk / WeChat etc. channels and routes inbound messages to a headless
     /// agent turn. Shared with the inbound consumer loop spawned at startup.
@@ -211,6 +214,7 @@ impl AppState {
             dap: Arc::new(DapManager::new()),
             terminal_snippets: Arc::new(Mutex::new(HashMap::new())),
             webview_resource_roots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            native_plugin_jobs: Arc::new(NativePluginJobManager::new()),
             gateway: Arc::new(GatewayManager::new()),
         }
     }

@@ -1,0 +1,72 @@
+{
+  "id": "agentz.dep-mapper",
+  "name": "dep-mapper",
+  "displayName": "Dependency & Capability Mapper",
+  "description": "Reference AgentZ Native Plugin demonstrating dual canvas/source editing, host-mediated workspace scanning, source jumps, declarative ViewSpec, and Harness Skill/MCP artifact proposals.",
+  "version": "0.1.0",
+  "publisher": "agentz",
+  "manifestVersion": 1,
+  "engines": {
+    "agentzPluginApi": "^1.0"
+  },
+  "activation": [
+    "onDocument:depgraph",
+    "onCommand:dep-mapper.scanWorkspace"
+  ],
+  "worker": {
+    "runtime": "native-sidecar",
+    "entry": "dist/worker.cjs",
+    "timeoutMs": 20000
+  },
+  "contributes": {
+    "documents": [
+      {
+        "id": "depgraph",
+        "displayName": "Dependency & Capability Map",
+        "filenamePatterns": ["*.depgraph.json", "*.ontology.json"],
+        "defaultView": "dep-mapper.canvas"
+      }
+    ],
+    "views": [
+      {
+        "id": "dep-mapper.canvas",
+        "title": "Capability Canvas",
+        "slot": "editor",
+        "document": "depgraph",
+        "mode": "webview",
+        "entry": "dist/ui/index.html",
+        "enableScripts": true
+      }
+    ],
+    "commands": [
+      {
+        "id": "dep-mapper.scanWorkspace",
+        "title": "Scan Workspace for Entities & Endpoints"
+      }
+    ],
+    "jobs": [
+      {
+        "id": "scanWorkspace",
+        "title": "Scan Workspace Modules & Endpoints",
+        "description": "Inspects workspace source files through host-mediated permissions to discover modules, APIs, and evidence locations.",
+        "requiredPermissions": ["workspace.listFiles", "workspace.readSelected"]
+      }
+    ],
+    "artifacts": [
+      "fde.evidence",
+      "agentz.skillDraft",
+      "agentz.changeset",
+      "agentz.connectorDraft"
+    ]
+  },
+  "permissions": [
+    "workspace.listFiles",
+    "workspace.readSelected",
+    "documents.proposeEdit",
+    "jobs.run",
+    "artifacts.propose"
+  ],
+  "entitlement": {
+    "tier": "free"
+  }
+}

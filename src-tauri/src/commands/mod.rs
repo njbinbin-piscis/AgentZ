@@ -37,6 +37,7 @@ pub mod journal;
 pub mod marketplace;
 pub mod memory_consolidate;
 pub mod memory_extract;
+pub mod native_plugins;
 pub mod notification_inbox;
 pub mod platform;
 pub mod pool;

@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dependency &amp; Capability Canvas</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #141722;
+      --panel: #1b2030;
+      --card: #22283c;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #e6edf3;
+      --muted: #9aa4b2;
+      --accent: #6d5dfc;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    header .title { font-size: 13px; font-weight: 600; margin-right: 8px; }
+    button {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: transparent; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .status { margin-left: auto; font-size: 11px; color: var(--muted); }
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 290px;
+      min-height: 0;
+    }
+    .canvas-pane {
+      position: relative;
+      overflow: auto;
+      background:
+        radial-gradient(circle at 1px 1px, rgba(255,255,255,0.06) 1px, transparent 0);
+      background-size: 20px 20px;
+    }
+    svg { display: block; min-width: 100%; min-height: 100%; }
+    .node { cursor: grab; user-select: none; }
+    .node:active { cursor: grabbing; }
+    .node rect { fill: var(--panel); stroke: var(--border); stroke-width: 1.5; }
+    .node.selected rect { stroke: var(--accent); stroke-width: 2.2; }
+    .node.candidate rect { stroke-dasharray: 5 3; stroke: var(--warn); }
+    .node.confirmed rect { stroke: var(--ok); }
+    .node.selected.confirmed rect,
+    .node.selected.candidate rect { stroke: var(--accent); }
+    .node text.lbl { fill: var(--text); font-size: 12px; font-weight: 600; }
+    .node text.sub { fill: var(--muted); font-size: 10px; }
+    .edge { stroke: rgba(160, 175, 200, 0.55); stroke-width: 1.5; }
+    .edge-label { fill: var(--muted); font-size: 10px; }
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 12px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    .field input, .field select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      background: rgba(255,255,255,0.08);
+    }
+    .log-box {
+      margin-top: auto;
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="title" id="docTitle">Capability Map</span>
+    <button type="button" id="btnAdd">+ Add Entity</button>
+    <button type="button" class="primary" id="btnScan">Scan Workspace</button>
+    <button type="button" id="btnSkill">Propose Harness Skill</button>
+    <button type="button" id="btnConnector">Propose MCP Connector</button>
+    <span class="status" id="statusText">Ready</span>
+  </header>
+
+  <div class="workspace">
+    <div class="canvas-pane">
+      <svg id="svg" width="960" height="580">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="rgba(160,175,200,0.7)"></path>
+          </marker>
+        </defs>
+        <g id="edgesLayer"></g>
+        <g id="nodesLayer"></g>
+      </svg>
+    </div>
+    <aside id="inspector">
+      <div style="color: var(--muted);">Select a node on the canvas to inspect or edit its business mapping.</div>
+    </aside>
+  </div>
+
+  <script>
+    const api = window.acquireAgentZPluginApi();
+    const NODE_W = 190;
+    const NODE_H = 60;
+
+    let docMeta = null;
+    let model = { title: "Capability Map", nodes: [], edges: [] };
+    let selectedId = null;
+    let dragging = null;
+
+    const svg = document.getElementById("svg");
+    const edgesLayer = document.getElementById("edgesLayer");
+    const nodesLayer = document.getElementById("nodesLayer");
+    const inspector = document.getElementById("inspector");
+    const docTitle = document.getElementById("docTitle");
+    const statusText = document.getElementById("statusText");
+
+    function setStatus(msg) {
+      statusText.textContent = msg;
+    }
+
+    function ensurePositions(nodes) {
+      const cols = Math.max(1, Math.min(4, Math.ceil(Math.sqrt(nodes.length || 1))));
+      nodes.forEach((n, idx) => {
+        if (typeof n.x !== "number") n.x = 40 + (idx % cols) * 230;
+        if (typeof n.y !== "number") n.y = 40 + Math.floor(idx / cols) * 115;
+      });
+    }
+
+    async function commitModel(summary) {
+      if (!docMeta) return;
+      const nextJson = JSON.stringify(model, null, 2) + "\n";
+      try {
+        const res = await api.proposeEdit(nextJson, docMeta.revision, summary);
+        docMeta.revision = res.revision;
+        setStatus(`Saved to editor buffer (${summary}) · rev ${res.revision}`);
+      } catch (e) {
+        setStatus(`Edit blocked: ${e.message}`);
+      }
+    }
+
+    function render() {
+      docTitle.textContent = model.title || (docMeta && docMeta.name) || "Capability Map";
+      ensurePositions(model.nodes);
+
+      const maxX = Math.max(900, ...model.nodes.map((n) => n.x + NODE_W + 60));
+      const maxY = Math.max(520, ...model.nodes.map((n) => n.y + NODE_H + 60));
+      svg.setAttribute("width", String(maxX));
+      svg.setAttribute("height", String(maxY));
+
+      const byId = new Map(model.nodes.map((n) => [n.id, n]));
+      edgesLayer.innerHTML = "";
+      for (const edge of model.edges || []) {
+        const a = byId.get(edge.from);
+        const b = byId.get(edge.to);
+        if (!a || !b) continue;
+        const x1 = a.x + NODE_W / 2;
+        const y1 = a.y + NODE_H / 2;
+        const x2 = b.x + NODE_W / 2;
+        const y2 = b.y + NODE_H / 2;
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("x1", x1);
+        line.setAttribute("y1", y1);
+        line.setAttribute("x2", x2);
+        line.setAttribute("y2", y2);
+        line.setAttribute("class", "edge");
+        line.setAttribute("marker-end", "url(#arrow)");
+        edgesLayer.appendChild(line);
+
+        if (edge.label) {
+          const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          t.setAttribute("x", (x1 + x2) / 2);
+          t.setAttribute("y", (y1 + y2) / 2 - 5);
+          t.setAttribute("text-anchor", "middle");
+          t.setAttribute("class", "edge-label");
+          t.textContent = edge.label;
+          edgesLayer.appendChild(t);
+        }
+      }
+
+      nodesLayer.innerHTML = "";
+      for (const node of model.nodes) {
+        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        const statusCls = node.status === "candidate" ? "candidate" : "confirmed";
+        g.setAttribute(
+          "class",
+          `node ${statusCls}${selectedId === node.id ? " selected" : ""}`,
+        );
+        g.setAttribute("transform", `translate(${node.x},${node.y})`);
+
+        const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        rect.setAttribute("width", NODE_W);
+        rect.setAttribute("height", NODE_H);
+        rect.setAttribute("rx", 8);
+        g.appendChild(rect);
+
+        const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        lbl.setAttribute("x", 12);
+        lbl.setAttribute("y", 24);
+        lbl.setAttribute("class", "lbl");
+        lbl.textContent = (node.label || node.id).slice(0, 23);
+        g.appendChild(lbl);
+
+        const sub = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        sub.setAttribute("x", 12);
+        sub.setAttribute("y", 44);
+        sub.setAttribute("class", "sub");
+        const kindTag = node.kind ? `[${node.kind}] ` : "";
+        sub.textContent = (kindTag + (node.subtitle || node.id)).slice(0, 27);
+        g.appendChild(sub);
+
+        g.addEventListener("mousedown", (e) => {
+          selectedId = node.id;
+          dragging = { id: node.id, ox: e.clientX - node.x, oy: e.clientY - node.y, moved: false };
+          render();
+        });
+
+        nodesLayer.appendChild(g);
+      }
+
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const node = model.nodes.find((n) => n.id === selectedId);
+      if (!node) {
+        inspector.innerHTML = `<div style="color:var(--muted)">Select a node to inspect or confirm its business semantics.</div>`;
+        return;
+      }
+      inspector.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>${node.id}</strong>
+          <span class="pill">${node.status || "confirmed"}</span>
+        </div>
+        <div class="field">
+          <label>Business Label</label>
+          <input id="inpLabel" value="${String(node.label || "").replace(/"/g, "&quot;")}" />
+        </div>
+        <div class="field">
+          <label>Kind</label>
+          <select id="inpKind">
+            ${["entity", "api", "service", "database", "module", "backend"]
+              .map((k) => `<option value="${k}" ${node.kind === k ? "selected" : ""}>${k}</option>`)
+              .join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>Status (Evidence vs Confirmed)</label>
+          <select id="inpStatus">
+            <option value="candidate" ${node.status === "candidate" ? "selected" : ""}>candidate</option>
+            <option value="confirmed" ${node.status !== "candidate" ? "selected" : ""}>confirmed</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Source File (workspace-relative)</label>
+          <input id="inpPath" value="${String((node.sourceLocation && node.sourceLocation.path) || "").replace(/"/g, "&quot;")}" />
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="primary" id="btnApplyNode">Update Model</button>
+          ${node.sourceLocation && node.sourceLocation.path
+            ? `<button type="button" id="btnOpenSrc">Open Source (${node.sourceLocation.path}:${node.sourceLocation.line || 1})</button>`
+            : ""}
+        </div>
+      `;
+
+      document.getElementById("btnApplyNode").onclick = async () => {
+        node.label = document.getElementById("inpLabel").value.trim() || node.id;
+        node.kind = document.getElementById("inpKind").value;
+        node.status = document.getElementById("inpStatus").value;
+        const p = document.getElementById("inpPath").value.trim();
+        if (p) {
+          node.sourceLocation = { path: p, line: (node.sourceLocation && node.sourceLocation.line) || 1 };
+        }
+        render();
+        await commitModel(`update ${node.id}`);
+      };
+
+      const openBtn = document.getElementById("btnOpenSrc");
+      if (openBtn && node.sourceLocation) {
+        openBtn.onclick = () =>
+          api.openLocation(node.sourceLocation.path, node.sourceLocation.line || 1, 1);
+      }
+    }
+
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const node = model.nodes.find((n) => n.id === dragging.id);
+      if (!node) return;
+      node.x = Math.max(12, Math.round(e.clientX - dragging.ox));
+      node.y = Math.max(12, Math.round(e.clientY - dragging.oy));
+      dragging.moved = true;
+      render();
+    });
+
+    window.addEventListener("mouseup", async () => {
+      if (!dragging) return;
+      const wasMoved = dragging.moved;
+      const id = dragging.id;
+      dragging = null;
+      if (wasMoved) {
+        await commitModel(`move ${id}`);
+      }
+    });
+
+    document.getElementById("btnAdd").onclick = async () => {
+      const idx = model.nodes.length + 1;
+      const id = `entity:item_${idx}`;
+      model.nodes.push({
+        id,
+        label: `Business Entity ${idx}`,
+        kind: "entity",
+        subtitle: "Confirmed domain concept",
+        status: "confirmed",
+        x: 60 + ((idx * 40) % 360),
+        y: 60 + ((idx * 35) % 240),
+      });
+      selectedId = id;
+      render();
+      await commitModel(`add ${id}`);
+    };
+
+    document.getElementById("btnScan").onclick = async () => {
+      setStatus("Running host-mediated workspace scan...");
+      try {
+        const jobRes = await api.runJob("scanWorkspace", {});
+        if (jobRes.status !== "completed") {
+          setStatus(`Scan failed: ${jobRes.error || jobRes.status}`);
+          return;
+        }
+        const discovered = (jobRes.result && jobRes.result.nodes) || [];
+        const newEdges = (jobRes.result && jobRes.result.edges) || [];
+        const existingIds = new Set(model.nodes.map((n) => n.id));
+        let added = 0;
+        for (const n of discovered) {
+          if (!existingIds.has(n.id)) {
+            model.nodes.push(n);
+            existingIds.add(n.id);
+            added++;
+          }
+        }
+        const existingEdges = new Set((model.edges || []).map((e) => e.id));
+        for (const e of newEdges) {
+          if (!existingEdges.has(e.id)) {
+            model.edges.push(e);
+            existingEdges.add(e.id);
+          }
+        }
+        render();
+        setStatus(`Scanned ${jobRes.result.scannedFiles} file(s), merged ${added} candidate node(s).`);
+        if (added > 0) {
+          await commitModel(`merge ${added} scanned evidence nodes`);
+        }
+      } catch (e) {
+        setStatus(`Scan blocked: ${e.message}`);
+      }
+    };
+
+    document.getElementById("btnSkill").onclick = async () => {
+      const confirmed = model.nodes.filter((n) => n.status !== "candidate");
+      const lines = confirmed.map(
+        (n) => `- **${n.label}** (\`${n.kind || "entity"}\`)${n.sourceLocation ? ` — \`${n.sourceLocation.path}:${n.sourceLocation.line || 1}\`` : ""}`,
+      );
+      const md = [
+        "---",
+        "name: capability-model-guide",
+        `description: Harness skill generated from confirmed entities in ${model.title || "Capability Map"}.`,
+        "version: 0.1.0",
+        "tools: []",
+        "---",
+        "",
+        `# ${model.title || "Capability Map"} — Harness Skill`,
+        "",
+        "## Confirmed Business Concepts",
+        lines.length ? lines.join("\n") : "- (No confirmed nodes yet)",
+        "",
+        "## Guardrails",
+        "- Call the documented service/API entry points rather than mutating tables directly.",
+        "- Verify expected, not-found, and unauthorized outcomes before completing a task.",
+        "",
+      ].join("\n");
+
+      try {
+        await api.proposeArtifact({
+          id: "skill-" + Date.now(),
+          kind: "agentz.skillDraft",
+          title: "Harness Skill Draft from Confirmed Model",
+          summary: `${confirmed.length} confirmed entity/API mapping(s) included.`,
+          skillSlug: "capability-model-guide",
+          skillMarkdown: md,
+        });
+        setStatus("Proposed Harness Skill Draft for user review.");
+      } catch (e) {
+        setStatus(`Artifact proposal blocked: ${e.message}`);
+      }
+    };
+
+    document.getElementById("btnConnector").onclick = async () => {
+      try {
+        await api.proposeArtifact({
+          id: "conn-" + Date.now(),
+          kind: "agentz.connectorDraft",
+          title: "Disabled MCP Connector Draft",
+          summary: "Starts disabled and references host-managed credentials (${cred:...}).",
+          connectorId: "domain-capability-mcp",
+          connectorJson: {
+            id: "domain-capability-mcp",
+            name: `${model.title || "Domain"} MCP`,
+            description: "Generated MCP adapter draft. Configure endpoint & credentials before enabling.",
+            transport: "http",
+            url: "https://internal.example.com/mcp",
+            headers: {
+              Authorization: "Bearer ${cred:domain-capability-mcp.token}",
+            },
+            enabled: false,
+          },
+        });
+        setStatus("Proposed disabled MCP connector draft for review.");
+      } catch (e) {
+        setStatus(`Artifact proposal blocked: ${e.message}`);
+      }
+    };
+
+    api.onDocumentChange((doc) => {
+      docMeta = doc;
+      try {
+        const parsed = JSON.parse(doc.content || "{}");
+        model = {
+          title: parsed.title || doc.name,
+          description: parsed.description || "",
+          nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+          edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+        };
+      } catch {
+        setStatus("Invalid JSON in source document — switch to Source view to fix.");
+      }
+      render();
+    });
+
+    api.ready();
+  </script>
+</body>
+</html>

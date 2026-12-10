@@ -1,0 +1,7 @@
+{
+  "name": "@agentz/plugin-sdk",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "description": "Public TypeScript contract and types for AgentZ Native Plugins (.azpkg).",
+  "types": "index.d.ts"
+}

@@ -6,6 +6,8 @@ import MarkdownPreview from "./MarkdownPreview";
 import NotebookEditor from "../../extensions/notebook/NotebookEditor";
 import { customEditorRegistry } from "../../extensions/customEditorRegistry";
 import CustomEditorHost from "../../extensions/ui/CustomEditorHost";
+import { nativePluginRegistry } from "../../plugins/nativePluginRegistry";
+import NativePluginEditorHost from "../../plugins/NativePluginEditorHost";
 import { isHtmlPath, isMarkdownPath, isPreviewablePath } from "./FileIcon";
 import { resolveArtifactFullPath } from "../workz/artifactPaths";
 import type { OpenTab, TabViewMode } from "./types";
@@ -21,6 +23,8 @@ interface FileViewerProps {
   onViewModeChange: (mode: TabViewMode) => void;
   /** Load this file in the embedded browser over file:// (full JS/network). */
   onOpenInBrowser?: () => void;
+  /** Jump to a workspace-relative source file and optional line/column. */
+  onOpenLocation?: (path: string, line?: number, column?: number) => void;
   conflict?: EditorConflictBannerProps | null;
 }
 
@@ -81,6 +85,7 @@ export default function FileViewer({
   onSave,
   onViewModeChange,
   onOpenInBrowser,
+  onOpenLocation,
   conflict,
 }: FileViewerProps) {
   const { t } = useTranslation();
@@ -89,12 +94,21 @@ export default function FileViewer({
     customEditorRegistry.subscribe,
     customEditorRegistry.getSnapshot,
   );
+  const nativePluginVersion = useSyncExternalStore(
+    nativePluginRegistry.subscribe,
+    nativePluginRegistry.getSnapshot,
+  );
   const storedMode = tab.viewMode ?? "editor";
   const viewMode = storedMode === "preview" && previewBroken ? "editor" : storedMode;
   useEffect(() => {
     setPreviewBroken(false);
   }, [tab.path]);
 
+  const nativeMatch = useMemo(
+    () => (!tab.isDiff ? nativePluginRegistry.matchDocument(tab.path) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tab.isDiff, tab.path, nativePluginVersion],
+  );
   const custom = useMemo(
     () => (!tab.isDiff ? customEditorRegistry.match(tab.path) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -127,6 +141,26 @@ export default function FileViewer({
         </PreviewErrorBoundary>
         {previewBroken && <div className="agentz-preview-failed">{t("ide.previewFailed")}</div>}
       </div>
+    );
+  }
+
+  if (nativeMatch && !tab.isReadOnly && !previewBroken) {
+    return (
+      <PreviewErrorBoundary
+        resetKey={`${fullPath}:${nativeMatch.plugin.id}:${nativeMatch.document.id}`}
+        onError={() => setPreviewBroken(true)}
+      >
+        <NativePluginEditorHost
+          tab={tab}
+          projectDir={projectDir}
+          match={nativeMatch}
+          reveal={reveal}
+          onChange={onChange}
+          onSave={onSave}
+          onOpenLocation={onOpenLocation}
+          conflict={conflict}
+        />
+      </PreviewErrorBoundary>
     );
   }
 

@@ -1,7 +1,8 @@
-import { useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
 import { revealInFolder } from "../../services/tauri";
+import { nativePluginRegistry } from "../../plugins/nativePluginRegistry";
 import type { PickedElement } from "../../services/tauri/browser";
 import type { WorkzProject } from "../../services/tauri/workz";
 import type { IndexBuildStatus } from "../../services/tauri/graphIndex";
@@ -115,6 +116,10 @@ export default function CodeZWorkspace(props: IDEProps) {
   const chatSessionId = useSyncExternalStore(subscribeActiveChatSession, getActiveChatSession);
   const fileTreeMenuRef = useRef<HTMLDivElement>(null);
   const fileTreeMenuStyle = useContextMenuPosition(s.fileTreeContextMenu, fileTreeMenuRef);
+
+  useEffect(() => {
+    void nativePluginRegistry.refresh();
+  }, [projectDir]);
 
   return (
     <div className="pond-ide" ref={s.ideRef}>
@@ -402,6 +407,7 @@ export default function CodeZWorkspace(props: IDEProps) {
                 onChange={s.handleEditorChange}
                 onViewModeChange={(mode) => s.setTabViewMode(s.activeTab!.path, mode)}
                 onOpenInBrowser={projectDir ? () => void s.openFileInBrowser(s.activeTab!.path) : undefined}
+                onOpenLocation={(path, line, col) => void s.revealInFile(path, line ?? 1, col ?? 1)}
                 onSave={() => {
                   const p = s.activeTabPathRef.current;
                   if (p && !p.startsWith("diff:")) s.saveFile(p);

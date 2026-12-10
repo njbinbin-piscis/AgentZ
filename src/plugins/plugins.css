@@ -1,0 +1,547 @@
+/* AgentZ Native Plugin Framework styles */
+
+.azp-editor-host {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+}
+
+.azp-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.azp-plugin-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-tertiary, rgba(128, 128, 160, 0.14));
+  color: var(--text-secondary, #a8b0c0);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.azp-toolbar-spacer {
+  flex: 1;
+}
+
+.azp-rev-badge {
+  font-size: 11px;
+  opacity: 0.7;
+  font-family: var(--font-mono, monospace);
+}
+
+.azp-surface-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.azp-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+
+.azp-banner-warn {
+  background: rgba(235, 170, 52, 0.14);
+  color: var(--text-primary, #e6edf3);
+}
+
+.azp-banner-info {
+  background: rgba(88, 166, 255, 0.12);
+  color: var(--text-primary, #e6edf3);
+}
+
+.azp-banner-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.azp-btn {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  background: transparent;
+  color: var(--text-primary, #e6edf3);
+}
+
+.azp-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.azp-btn-primary {
+  background: var(--accent-color, #6d5dfc);
+  border-color: transparent;
+  color: #fff;
+}
+
+.azp-btn-secondary:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+
+.azp-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-color, #7aa2f7);
+  cursor: pointer;
+  font-size: 11px;
+  text-decoration: underline;
+  padding: 0 4px;
+}
+
+/* Declarative ViewSpec renderer */
+.azp-declarative-root {
+  flex: 1;
+  overflow: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.azp-declarative-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.azp-declarative-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.azp-declarative-sub {
+  font-size: 12px;
+  color: var(--text-secondary, #9aa4b2);
+}
+
+.azp-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+}
+
+.azp-stat-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+}
+
+.azp-stat-label {
+  font-size: 11px;
+  color: var(--text-secondary, #9aa4b2);
+}
+
+.azp-stat-value {
+  font-size: 18px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.azp-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.azp-block-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.azp-graph-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.azp-graph-canvas-wrap {
+  overflow: auto;
+  max-height: 420px;
+  background: var(--bg-secondary, rgba(16, 18, 28, 0.5));
+}
+
+.azp-graph-svg {
+  display: block;
+}
+
+.azp-edge-line {
+  stroke: var(--text-secondary, #6e7a8a);
+  stroke-width: 1.5;
+  opacity: 0.7;
+}
+
+.azp-edge-arrow {
+  fill: var(--text-secondary, #6e7a8a);
+}
+
+.azp-edge-label {
+  font-size: 10px;
+  fill: var(--text-secondary, #9aa4b2);
+}
+
+.azp-node-rect {
+  fill: var(--bg-primary, #1a1d28);
+  stroke: var(--border-color, rgba(255, 255, 255, 0.22));
+  stroke-width: 1.2;
+}
+
+.azp-node-rect.status-candidate {
+  stroke-dasharray: 4 3;
+}
+
+.azp-node.active .azp-node-rect {
+  stroke: var(--accent-color, #6d5dfc);
+  stroke-width: 2;
+}
+
+.azp-node-title {
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--text-primary, #e6edf3);
+}
+
+.azp-node-sub {
+  font-size: 10px;
+  fill: var(--text-secondary, #9aa4b2);
+}
+
+.azp-graph-inspector {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  font-size: 12px;
+}
+
+.azp-inspector-heading {
+  font-weight: 600;
+}
+
+.azp-inspector-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary, #9aa4b2);
+}
+
+.azp-inspector-sub {
+  color: var(--text-secondary, #9aa4b2);
+}
+
+.azp-table-wrap {
+  overflow: auto;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 8px;
+}
+
+.azp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.azp-table th,
+.azp-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.azp-table tbody tr.clickable:hover {
+  cursor: pointer;
+  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
+}
+
+.azp-tree-list {
+  list-style: none;
+  margin: 0;
+}
+
+.azp-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.azp-tree-detail {
+  color: var(--text-secondary, #9aa4b2);
+  font-size: 11px;
+}
+
+.azp-actions-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.azp-inspector-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.azp-inspector-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.azp-inspector-label {
+  color: var(--text-secondary, #9aa4b2);
+  min-width: 100px;
+}
+
+.azp-inspector-code {
+  font-family: var(--font-mono, monospace);
+}
+
+/* Artifact review modal */
+.azp-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+}
+
+.azp-modal {
+  width: min(760px, 92vw);
+  max-height: 82vh;
+  background: var(--bg-primary, #181a24);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.azp-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+
+.azp-modal-sub {
+  padding: 10px 16px 0;
+  font-size: 12px;
+  color: var(--text-secondary, #a8b0c0);
+}
+
+.azp-modal-body {
+  padding: 12px 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.azp-artifact-file {
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.azp-artifact-file-path {
+  padding: 6px 10px;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  background: var(--bg-secondary, rgba(255, 255, 255, 0.04));
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.azp-artifact-pre {
+  margin: 0;
+  padding: 10px;
+  font-size: 11px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.azp-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+
+/* NativePluginsManager */
+.azp-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  overflow: auto;
+}
+
+.azp-manager-intro {
+  font-size: 12px;
+  color: var(--text-secondary, #9aa4b2);
+  line-height: 1.45;
+}
+
+.azp-manager-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.azp-empty {
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--text-secondary, #9aa4b2);
+  border: 1px dashed var(--border-color, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  text-align: center;
+}
+
+.azp-plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.azp-plugin-card {
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.azp-plugin-card.disabled {
+  opacity: 0.6;
+}
+
+.azp-plugin-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.azp-plugin-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.azp-plugin-id {
+  font-size: 11px;
+  color: var(--text-secondary, #9aa4b2);
+  font-family: var(--font-mono, monospace);
+  margin-top: 2px;
+}
+
+.azp-plugin-card-controls {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.azp-plugin-desc {
+  font-size: 12px;
+  color: var(--text-secondary, #b2bcc9);
+}
+
+.azp-plugin-meta-row {
+  font-size: 11px;
+  color: var(--text-secondary, #9aa4b2);
+}
+
+.azp-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(128, 138, 160, 0.18);
+  color: var(--text-primary, #e6edf3);
+}
+
+.azp-badge-commercial {
+  background: rgba(109, 93, 252, 0.24);
+}
+
+.azp-perms-box {
+  padding-top: 6px;
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.azp-perms-title {
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.azp-perms-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.azp-perm-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  cursor: pointer;
+}
+
+/* Tab bar in ExtensionsManager */
+.azp-ext-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.azp-ext-tab {
+  font-size: 12px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary, #9aa4b2);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+
+.azp-ext-tab.active {
+  color: var(--text-primary, #e6edf3);
+  border-bottom-color: var(--accent-color, #6d5dfc);
+  font-weight: 600;
+}

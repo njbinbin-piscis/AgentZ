@@ -493,7 +493,7 @@ fn resolve_host_js(app: &AppHandle, explicit: Option<String>) -> Result<PathBuf,
 
 /// Node executable for the local host: `$CODEZ_NODE` → bundled pinned
 /// runtime → system `node`.
-fn node_bin(app: &AppHandle) -> String {
+pub(crate) fn node_bin(app: &AppHandle) -> String {
     if let Ok(n) = std::env::var("CODEZ_NODE") {
         return n;
     }
