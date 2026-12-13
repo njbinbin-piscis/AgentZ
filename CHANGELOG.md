@@ -5,6 +5,20 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+
+- **AgentZ Native Plugin Framework (v1).** Added `.azpkg` package lifecycle (`native_plugin_install`, `list`, `set_enabled`, `uninstall`, permission proxy, and worker job runner), declarative `ViewSpec` schema + validator + renderer, isolated `acquireAgentZPluginApi()` Webview host with CSP/message verification, dual Canvas / Declarative / Monaco custom editor integration in CodeZ, SDK typings (`packages/agentz-plugin-sdk`), packager (`scripts/pack-azpkg.mjs`), and the `dep-mapper` sample plugin (`examples/plugins/dep-mapper`).
+- **Linux and macOS command runner & OS sandbox (`proc_unix_sandbox`).** Enabled foreground and background `shell` (`/bin/sh`, `bash`, `zsh`) and `code_run` execution on Linux and macOS across all three security levels: `strict` runs under Linux `bubblewrap (bwrap)` or macOS Seatbelt (`/usr/bin/sandbox-exec`) with no network and workspace-only writes (failing closed if unavailable); `balanced` runs as the current user with `cwd` pinned to `workspace_root`, `setsid`/`killpg` process-group management, and timeout-to-background promotion; `dev` disables the OS sandbox completely with unrestricted `cwd`.
+- **Browser action risk tiering.** Added shared `BrowserActionRisk` classification (`ReadOnly`, `Interactive`, `HighRisk`) across `PolicyGate`, `GuardedBrowserTool`, and `ApprovalHooks`. In `balanced` mode, read-only browser observations (`snapshot`, `screenshot`, `get_url`, etc.) auto-approve without prompt spam while high-risk actions (`eval_js`, cookie operations, `download_file`) require explicit confirmation (not silently bypassed by a broad `browser` allowlist entry).
+
+### Fixed
+
+- **Linux/macOS foreground `shell` and `code_run` refusal.** Removed the blanket non-Windows refusal that blocked foreground commands even in `balanced` and `dev` modes.
+- **Unified permission policy consistency.** Routed `code_run` through `PolicyGate::check_command` and `confirm_shell`; aligned `eval_js`, browser cookie operations (`get_cookies`, `set_cookie`, `clear_cookies`), `download_file`, and out-of-workspace paths across `strict` (deny), `balanced` (warn/confirm), and `dev` (allow, no sandbox, retaining only irreversible destructive-command confirmation).
+- **Cross-platform tool descriptions, system prompt, and Settings copy.** Updated `shell`/`code_run` schemas, `command_security_section`, builtin tool catalog hints, and `en`/`zh` i18n copy to accurately describe Windows AppContainer, Linux bubblewrap, macOS Seatbelt, browser `eval_js`/cookie rules, and unsandboxed `dev` mode.
+
 ## [1.0.89] - 2026-12-07
 
 ### Added
