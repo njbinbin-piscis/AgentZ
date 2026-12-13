@@ -12,6 +12,47 @@ pub enum PolicyDecision {
     Warn(String),
 }
 
+/// Risk tier for `browser` tool actions, shared by `PolicyGate`, `GuardedBrowserTool`,
+/// and `ApprovalHooks` so browser permissions stay consistent end-to-end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserActionRisk {
+    /// Non-mutating observation and wait/assert queries (`snapshot`, `screenshot`, `get_text`, etc.).
+    ReadOnly,
+    /// Standard page interaction (`navigate`, `click`, `fill`, `scroll`, tab switching, etc.).
+    Interactive,
+    /// Privileged page-context execution, session-state mutation, or file download
+    /// (`eval_js`, `get_cookies`, `set_cookie`, `clear_cookies`, `download_file`).
+    HighRisk,
+}
+
+/// Classify a `browser` tool action into its permission risk tier.
+pub fn browser_action_risk(action: &str) -> BrowserActionRisk {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "eval_js" | "get_cookies" | "set_cookie" | "clear_cookies" | "download_file" => {
+            BrowserActionRisk::HighRisk
+        }
+        "snapshot"
+        | "screenshot"
+        | "annotate_screenshot"
+        | "get_interactive_elements"
+        | "get_content"
+        | "get_text"
+        | "get_attribute"
+        | "get_url"
+        | "get_title"
+        | "list_tabs"
+        | "assert_text"
+        | "assert_visible"
+        | "assert_url"
+        | "assert_title"
+        | "wait_for"
+        | "wait_for_text"
+        | "list_downloads"
+        | "detect_challenge" => BrowserActionRisk::ReadOnly,
+        _ => BrowserActionRisk::Interactive,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Blocked shell command patterns (Windows + Unix)
 // ---------------------------------------------------------------------------
@@ -250,7 +291,10 @@ impl PolicyGate {
         let canonical = Self::normalize_path_for_compare(canonical);
         let ws = Self::normalize_path_for_compare(ws);
 
-        if canonical.starts_with(&ws) || self.extra_read_roots.iter().any(|r| canonical.starts_with(r)) {
+        if canonical.starts_with(&ws)
+            || self.extra_read_roots.iter().any(|r| canonical.starts_with(r))
+            || self.mode == PolicyMode::Dev
+        {
             PolicyDecision::Allow
         } else if self.allow_outside_workspace {
             PolicyDecision::Warn(format!(
@@ -391,12 +435,42 @@ impl PolicyGate {
 
     /// Check a browser eval_js action
     pub fn check_browser_js(&self, _js: &str) -> PolicyDecision {
-        if self.mode == PolicyMode::Strict {
-            return PolicyDecision::Deny(
+        match self.mode {
+            PolicyMode::Strict => PolicyDecision::Deny(
                 "Executing JavaScript in browser is disabled in strict mode".into(),
-            );
+            ),
+            PolicyMode::Balanced => PolicyDecision::Warn(
+                "Executing JavaScript in browser — ensure the code is safe".into(),
+            ),
+            PolicyMode::Dev => PolicyDecision::Allow,
         }
-        PolicyDecision::Warn("Executing JavaScript in browser — ensure the code is safe".into())
+    }
+
+    /// Check browser cookie read/write/clear actions
+    pub fn check_browser_cookies(&self, action: &str) -> PolicyDecision {
+        match self.mode {
+            PolicyMode::Strict => PolicyDecision::Deny(format!(
+                "Browser cookie operation '{}' is disabled in strict mode",
+                action
+            )),
+            PolicyMode::Balanced => PolicyDecision::Warn(
+                "Cookie operation in browser — may affect authentication/session state".into(),
+            ),
+            PolicyMode::Dev => PolicyDecision::Allow,
+        }
+    }
+
+    /// Check browser file download actions
+    pub fn check_browser_download(&self) -> PolicyDecision {
+        match self.mode {
+            PolicyMode::Strict => PolicyDecision::Deny(
+                "Downloading files in browser is disabled in strict mode".into(),
+            ),
+            PolicyMode::Balanced => PolicyDecision::Warn(
+                "Downloading file in browser — verify source URL and destination".into(),
+            ),
+            PolicyMode::Dev => PolicyDecision::Allow,
+        }
     }
 
     /// Check user input for prompt injection attempts
@@ -426,7 +500,7 @@ impl PolicyGate {
                     return self.check_path(path);
                 }
             }
-            "shell" | "bash" | "powershell" | "powershell_query" => {
+            "shell" | "bash" | "powershell" | "powershell_query" | "code_run" => {
                 if let Some(cmd) = input["command"]
                     .as_str()
                     .or(input["cmd"].as_str())
@@ -444,15 +518,17 @@ impl PolicyGate {
                         }
                     }
                     "eval_js" => {
-                        if let Some(js) = input["js"].as_str() {
-                            return self.check_browser_js(js);
-                        }
+                        let js = input["js"]
+                            .as_str()
+                            .or_else(|| input["script"].as_str())
+                            .unwrap_or("");
+                        return self.check_browser_js(js);
                     }
                     "get_cookies" | "set_cookie" | "clear_cookies" => {
-                        return PolicyDecision::Warn(
-                            "Cookie operation in browser — may affect authentication/session state"
-                                .into(),
-                        );
+                        return self.check_browser_cookies(action);
+                    }
+                    "download_file" => {
+                        return self.check_browser_download();
                     }
                     _ => {}
                 }
@@ -741,5 +817,78 @@ mod tests {
         assert_eq!(PolicyMode::parse("dev"), PolicyMode::Dev);
         assert_eq!(PolicyMode::parse("balanced"), PolicyMode::Balanced);
         assert_eq!(PolicyMode::parse("unknown"), PolicyMode::Balanced);
+    }
+
+    // ── browser eval_js, cookies, downloads & code_run policy matrix ──────
+    #[test]
+    fn browser_high_risk_actions_follow_three_tier_policy() {
+        let strict = strict_gate();
+        let balanced = gate();
+        let dev = PolicyGate::with_profile(env::current_dir().unwrap(), "dev", 0);
+
+        for input in [
+            serde_json::json!({"action": "eval_js", "js": "document.title"}),
+            serde_json::json!({"action": "eval_js", "script": "1+1"}),
+            serde_json::json!({"action": "get_cookies"}),
+            serde_json::json!({"action": "set_cookie", "name": "sid", "value": "x"}),
+            serde_json::json!({"action": "clear_cookies"}),
+            serde_json::json!({"action": "download_file", "url": "https://example.com/a.zip"}),
+        ] {
+            assert!(
+                matches!(strict.check_tool_call("browser", &input), PolicyDecision::Deny(_)),
+                "strict must deny {input}"
+            );
+            assert!(
+                matches!(balanced.check_tool_call("browser", &input), PolicyDecision::Warn(_)),
+                "balanced must warn {input}"
+            );
+            assert_eq!(
+                dev.check_tool_call("browser", &input),
+                PolicyDecision::Allow,
+                "dev must allow {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_action_risk_separates_readonly_interactive_and_high_risk() {
+        assert_eq!(browser_action_risk("snapshot"), BrowserActionRisk::ReadOnly);
+        assert_eq!(browser_action_risk("screenshot"), BrowserActionRisk::ReadOnly);
+        assert_eq!(browser_action_risk("get_url"), BrowserActionRisk::ReadOnly);
+        assert_eq!(browser_action_risk("click"), BrowserActionRisk::Interactive);
+        assert_eq!(browser_action_risk("navigate"), BrowserActionRisk::Interactive);
+        assert_eq!(browser_action_risk("eval_js"), BrowserActionRisk::HighRisk);
+        assert_eq!(browser_action_risk("set_cookie"), BrowserActionRisk::HighRisk);
+        assert_eq!(browser_action_risk("download_file"), BrowserActionRisk::HighRisk);
+    }
+
+    #[test]
+    fn code_run_is_checked_by_policy_gate() {
+        let balanced = gate();
+        assert!(matches!(
+            balanced.check_tool_call("code_run", &serde_json::json!({"command": "format C:"})),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            balanced.check_tool_call(
+                "code_run",
+                &serde_json::json!({"command": "git reset --hard HEAD"})
+            ),
+            PolicyDecision::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn dev_mode_allows_outside_workspace_paths_and_localhost() {
+        let dev = PolicyGate::with_profile(env::current_dir().unwrap(), "dev", 0);
+        let outside = env::temp_dir().join("agentz-dev-outside-check.txt");
+        assert_eq!(
+            dev.check_path(&outside.to_string_lossy()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            dev.check_url("http://localhost:3000/api"),
+            PolicyDecision::Allow
+        );
     }
 }

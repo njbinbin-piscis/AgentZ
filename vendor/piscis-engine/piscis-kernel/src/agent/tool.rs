@@ -60,7 +60,17 @@ impl SandboxMode {
     /// What actually stopped the process, for messages the model will repeat.
     pub fn stop_note(self) -> &'static str {
         match self {
-            Self::Isolated => "the AppContainer was terminated",
+            Self::Isolated => {
+                if cfg!(windows) {
+                    "the AppContainer was terminated"
+                } else if cfg!(target_os = "linux") {
+                    "the bubblewrap sandbox was terminated"
+                } else if cfg!(target_os = "macos") {
+                    "the Seatbelt sandbox was terminated"
+                } else {
+                    "the OS sandbox was terminated"
+                }
+            }
             Self::Networked => "the workspace-pinned process was terminated",
             Self::Disabled => "the unsandboxed process was terminated",
         }

@@ -1,6 +1,3 @@
-// Only the Windows shell path uses these; gate them so Linux/macOS release builds (which
-// treat warnings as errors) do not fail on unused imports.
-#[cfg(windows)]
 use super::output::{
     collapse_repeated_lines, extract_error_lines, smart_truncate, TruncateStrategy,
 };
@@ -9,19 +6,14 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-
-#[cfg(windows)]
 use std::{
     ffi::OsString,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-#[cfg(windows)]
 const MAX_TIMEOUT_SECS: u64 = 600;
-#[cfg(windows)]
 const MAX_OUTPUT_BYTES: usize = 200 * 1024;
 
 /// cmd fixes its output code page when it starts, so `chcp 65001` must run
@@ -146,27 +138,30 @@ impl Tool for ShellTool {
         return "Execute a Windows shell command. Network and isolation follow the user's security level in Settings: strict = Windows AppContainer with no network and filesystem limited to the workspace; balanced = current user with network, working directory pinned inside the workspace; dev = sandbox disabled, current user, working directory may leave workspace_root. Elevated execution and other platforms are unavailable. Setup or cleanup failures stop execution without an unsandboxed retry. Supports PowerShell, 32-bit PowerShell, and cmd.exe. Windows PowerShell 5.1 reads a script file with no UTF-8 BOM using the Windows ANSI code page, so this host writes .ps1/.psm1/.psd1 with a UTF-8 BOM. PowerShell 5.1 also drops double quotes inside arguments passed to native programs (python, node, git): write them as \\\" (python -c 'print(\\\"x\\\")') or use code_run, whose cmd syntax passes quotes unchanged. In strict mode, cmd directory listings and PowerShell location/child-process commands fail because ancestors of the workspace are not listable, and cmd built-ins print non-ANSI characters as '?'; use PowerShell, file_list/file_search or .NET APIs instead.";
 
         #[cfg(not(windows))]
-        return "Unavailable: this platform does not have an enabled operating-system command sandbox. Commands are not executed.";
+        return "Execute a Unix shell command (/bin/sh by default, or bash/zsh). Network and isolation follow the user's security level in Settings: strict = OS sandbox (Linux bubblewrap / macOS Seatbelt) with no network and writes limited to workspace_root and /tmp; balanced = current user with network, working directory pinned inside workspace_root; dev = sandbox disabled, current user, working directory may leave workspace_root. Elevated execution is refused. Setup failures stop execution without an unsandboxed retry.";
     }
 
     fn input_schema(&self) -> Value {
-        let interpreter_description = if cfg!(windows) {
-            "Windows interpreter to use. Defaults to PowerShell."
+        let (interpreter_enum, interpreter_description) = if cfg!(windows) {
+            (
+                json!(["powershell", "powershell32", "cmd"]),
+                "Windows interpreter to use. Defaults to PowerShell.",
+            )
         } else {
-            "Ignored. This tool does not execute commands on this platform."
+            (
+                json!(["sh", "bash", "zsh"]),
+                "Unix shell interpreter to use. Defaults to sh (/bin/sh).",
+            )
         };
-        let elevated_description = if cfg!(windows) {
-            "Unsupported. Elevated execution is refused to preserve the AppContainer boundary."
-        } else {
-            "Ignored. This tool does not execute commands on this platform."
-        };
+        let elevated_description =
+            "Unsupported. Elevated execution is refused to preserve the security boundary.";
         json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command to execute" },
                 "interpreter": {
                     "type": "string",
-                    "enum": ["powershell", "powershell32", "cmd"],
+                    "enum": interpreter_enum,
                     "description": interpreter_description
                 },
                 "elevated": {
@@ -216,15 +211,20 @@ impl Tool for ShellTool {
         return Cow::Borrowed("Run a Windows shell command. Security level in Settings: strict = Windows AppContainer with no network; balanced = current user, cwd pinned to workspace_root; dev = sandbox disabled. elevated=true is refused.");
 
         #[cfg(not(windows))]
-        Cow::Borrowed("Unavailable: shell commands are not executed because an OS sandbox is unavailable on this platform.")
+        Cow::Borrowed("Run a Unix shell command (/bin/sh, bash, zsh). Security level in Settings: strict = Linux bubblewrap / macOS Seatbelt with no network; balanced = current user, cwd pinned to workspace_root; dev = sandbox disabled. elevated=true is refused.")
     }
 
     fn input_schema_minimal(&self) -> Value {
+        let interpreter_enum = if cfg!(windows) {
+            json!(["powershell", "powershell32", "cmd"])
+        } else {
+            json!(["sh", "bash", "zsh"])
+        };
         json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string" },
-                "interpreter": { "type": "string", "enum": ["powershell", "powershell32", "cmd"] },
+                "interpreter": { "type": "string", "enum": interpreter_enum },
                 "elevated": { "type": "boolean" },
                 "cwd": { "type": "string" },
                 "timeout": { "type": "integer", "minimum": 1 },
@@ -265,24 +265,6 @@ impl Tool for ShellTool {
 
         #[cfg(not(windows))]
         {
-            // No OS sandbox exists on this platform, so foreground execution
-            // stays refused. Explicit background work is the one exception:
-            // it runs as the current user (setsid process group) under the
-            // registry, with cwd pinned to the workspace unless the sandbox
-            // is disabled — the same scoping rule as the Windows runner.
-            let bg_params = super::background_process::parse_bg_params(&input);
-            if !bg_params.detached {
-                let _ = command;
-                return recovery_error(
-                    "Command execution refused: operating-system containment is unavailable on this platform.", ctx, false);
-            }
-            let Some(registry) = self.background_registry.clone() else {
-                return recovery_error(
-                    "Background execution is not configured by this host; run the command in the foreground instead.",
-                    ctx,
-                    false,
-                );
-            };
             let workspace_root = match ctx.workspace_root.canonicalize() {
                 Ok(root) => root,
                 Err(error) => {
@@ -294,14 +276,12 @@ impl Tool for ShellTool {
                 }
             };
             let requested_cwd = match input["cwd"].as_str() {
-                Some(cwd) if std::path::Path::new(cwd).is_absolute() => {
-                    std::path::PathBuf::from(cwd)
-                }
+                Some(cwd) if PathBuf::from(cwd).is_absolute() => PathBuf::from(cwd),
                 Some(cwd) => workspace_root.join(cwd),
                 None => workspace_root.clone(),
             };
-            let sandbox_disabled =
-                ctx.settings.sandbox_mode == crate::agent::tool::SandboxMode::Disabled;
+            let sandbox_mode = ctx.settings.sandbox_mode;
+            let sandbox_disabled = sandbox_mode == crate::agent::tool::SandboxMode::Disabled;
             let cwd = match requested_cwd.canonicalize() {
                 Ok(cwd)
                     if cwd.is_dir()
@@ -311,38 +291,226 @@ impl Tool for ShellTool {
                 }
                 Ok(_) => {
                     return recovery_error(
-                        "Sandbox working directory must be an existing directory inside workspace_root.", ctx, false)
+                        "Sandbox working directory must be an existing directory inside workspace_root.",
+                        ctx,
+                        false,
+                    )
                 }
                 Err(error) => {
-                    return recovery_error(format!(
-                        "Sandbox working directory is unavailable: {error}"
-                    ), ctx, false)
+                    return recovery_error(
+                        format!("Sandbox working directory is unavailable: {error}"),
+                        ctx,
+                        false,
+                    )
                 }
             };
-            let spec = super::background_process::bg_spec(
+
+            let interpreter = input["interpreter"].as_str().unwrap_or("sh");
+            let shell_program: &'static str = match interpreter {
+                "sh" => "/bin/sh",
+                "bash" => "/bin/bash",
+                "zsh" => "/bin/zsh",
+                _ => {
+                    return recovery_error(
+                        "Unsupported shell interpreter. Choose sh, bash, or zsh.",
+                        ctx,
+                        false,
+                    )
+                }
+            };
+            if !std::path::Path::new(shell_program).is_file() {
+                return recovery_error(
+                    format!("Requested shell interpreter `{shell_program}` is not installed."),
+                    ctx,
+                    false,
+                );
+            }
+
+            let timeout_secs = input["timeout"]
+                .as_u64()
+                .or_else(|| input["timeout_secs"].as_u64())
+                .or_else(|| input["timeout_ms"].as_u64().map(|ms| ms.div_ceil(1000)))
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(1, MAX_TIMEOUT_SECS);
+            let env_overrides = input["env"]
+                .as_object()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            value
+                                .as_str()
+                                .map(|value| (OsString::from(key), OsString::from(value)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            let bg_params = super::background_process::parse_bg_params(&input);
+            let bg_registry = self.background_registry.clone();
+            if bg_params.detached && bg_registry.is_none() {
+                return recovery_error(
+                    "Background execution is not configured by this host; run the command in the foreground instead.",
+                    ctx,
+                    false,
+                );
+            }
+            let bg_spec = super::background_process::bg_spec(
                 ctx,
                 command.chars().take(200).collect::<String>(),
                 cwd.to_string_lossy().into_owned(),
                 &bg_params,
             );
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg("-c").arg(command).current_dir(&cwd);
-            if let Some(env) = input["env"].as_object() {
-                for (key, value) in env {
-                    if let Some(value) = value.as_str() {
-                        cmd.env(key, value);
-                    }
+            let bg_detached = bg_params.detached;
+            let managed = bg_registry.map(|registry| {
+                crate::proc::unix_sandbox::UnixManagedBackground {
+                    registry,
+                    spec: bg_spec,
+                    detached: bg_detached,
+                }
+            });
+
+            let timeout = Duration::from_secs(timeout_secs);
+            let cancel = ctx.cancel.clone();
+            let command_owned = command.to_string();
+            let worker_workspace_root = workspace_root.clone();
+            let worker_cwd = cwd.clone();
+            let started = Instant::now();
+            let receipt = match ctx.owned_completion().register() {
+                Ok(receipt) => receipt,
+                Err(error) => return recovery_error(error, ctx, false),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let spawn_res = std::thread::Builder::new()
+                .name("shell-unix".to_string())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::proc::unix_sandbox::run_unix_command_managed(
+                            shell_program,
+                            &command_owned,
+                            &worker_workspace_root,
+                            &worker_cwd,
+                            timeout,
+                            cancel,
+                            &env_overrides,
+                            MAX_OUTPUT_BYTES,
+                            sandbox_mode,
+                            managed,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("shell worker panicked unexpectedly")));
+                    receipt.complete(
+                        result
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|_| "shell cleanup unconfirmed".into()),
+                    );
+                    let _ = tx.send(result);
+                });
+            if let Err(error) = spawn_res {
+                return recovery_error(
+                    format!("Failed to spawn shell worker thread: {error}"),
+                    ctx,
+                    false,
+                );
+            }
+            let result = rx.await;
+            let duration_ms = started.elapsed().as_millis();
+            if let Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Detached {
+                entry,
+                stdout_so_far,
+                stderr_so_far,
+            })) = &result
+            {
+                return Ok(super::background_process::detached_result(
+                    entry,
+                    bg_detached,
+                    stdout_so_far,
+                    stderr_so_far,
+                ));
+            }
+            let output = match result {
+                Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Completed(output))) => output,
+                Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Detached { .. })) => {
+                    unreachable!("detached handled above")
+                }
+                Ok(Err(error)) => {
+                    return recovery_error(
+                        sandbox_mode.setup_failure(format!("{error:#}")),
+                        ctx,
+                        false,
+                    )
+                }
+                Err(error) => {
+                    return recovery_error(format!("Shell command worker failed: {error}"), ctx, true)
+                }
+            };
+            let mut report = output.recovery_report(recovery_operation_id(ctx))?;
+            if output.timed_out {
+                return report
+                    .attach(ToolResult::err(format!(
+                        "Command timed out after {timeout_secs}s; {}.",
+                        sandbox_mode.stop_note()
+                    )))
+                    .map_err(anyhow::Error::msg);
+            }
+            if output.cancelled {
+                return report
+                    .attach(ToolResult::err(format!(
+                        "Command was cancelled; {}.",
+                        sandbox_mode.stop_note()
+                    )))
+                    .map_err(anyhow::Error::msg);
+            }
+
+            let stdout_raw = super::output::decode_process_output(&output.stdout);
+            let stderr_raw = super::output::decode_process_output(&output.stderr);
+            let (stdout, stdout_trimmed) = truncate_output(&stdout_raw, 24 * 1024);
+            let (stderr, stderr_trimmed) = truncate_output(&stderr_raw, 12 * 1024);
+            let collapsed_stdout = collapse_repeated_lines(&stdout);
+            let collapsed_stderr = collapse_repeated_lines(&stderr);
+            report.note_presentation_truncation(
+                stdout_trimmed || collapsed_stdout != stdout,
+                stderr_trimmed || collapsed_stderr != stderr,
+            );
+            let stdout = collapsed_stdout;
+            let stderr = collapsed_stderr;
+            let mut parts = vec![format!(
+                "[exit: {}] [duration: {}ms]",
+                output.exit_code, duration_ms
+            )];
+            if !stdout.is_empty() {
+                parts.push(format!("STDOUT:\n{stdout}"));
+            }
+            if !stderr.is_empty() {
+                parts.push(format!("STDERR:\n{stderr}"));
+            }
+            if stdout.is_empty() && stderr.is_empty() {
+                parts.push("(no output)".to_string());
+            }
+            if stdout_trimmed || stderr_trimmed {
+                if let Some(path) = crate::tools::output::spill_tool_output(
+                    &workspace_root,
+                    "shell",
+                    &stdout_raw,
+                    &stderr_raw,
+                ) {
+                    parts.push(format!(
+                        "Full output saved to {} — inspect omitted parts with file_read (offset/limit) or file_search instead of re-running.",
+                        crate::path_text::display_path(&path)
+                    ));
                 }
             }
-            return match super::background_process::spawn_command_detached(&registry, spec, cmd) {
-                Ok(entry) => Ok(super::background_process::detached_result(
-                    &entry,
-                    true,
-                    &[],
-                    &[],
-                )),
-                Err(error) => recovery_error(error, ctx, false),
-            };
+            if output.exit_code != 0 {
+                let errors = extract_error_lines(&stdout, &stderr);
+                if !errors.is_empty() {
+                    parts.push(format!("--- errors ---\n{}", errors.join("\n")));
+                }
+            }
+            return report
+                .attach(ToolResult::ok(parts.join("\n\n")))
+                .map_err(anyhow::Error::msg);
         }
 
         #[cfg(windows)]
@@ -641,7 +809,6 @@ impl Tool for ShellTool {
     }
 }
 
-#[cfg(windows)]
 fn truncate_output(s: &str, max_bytes: usize) -> (String, bool) {
     let strategy = if s.contains("error") || s.contains("Error") || s.contains("FAILED") {
         TruncateStrategy::ErrorAware
@@ -693,13 +860,14 @@ mod tests {
     fn shell_discloses_supported_os_sandbox_boundary() {
         let tool = ShellTool::default();
         let description = tool.description();
+        assert!(description.contains("security level in Settings"));
+        assert!(description.contains("sandbox disabled"));
+        assert!(description.contains("Elevated execution"));
         if cfg!(windows) {
             assert!(description.contains("Windows AppContainer"));
-            assert!(description.contains("security level in Settings"));
-            assert!(description.contains("sandbox disabled"));
-            assert!(description.contains("Elevated execution"));
         } else {
-            assert!(description.contains("Commands are not executed"));
+            assert!(description.contains("bubblewrap"));
+            assert!(description.contains("Seatbelt"));
         }
         let interpreter = tool.input_schema()["properties"]["interpreter"]["description"]
             .as_str()
@@ -709,7 +877,7 @@ mod tests {
             assert!(interpreter.contains("PowerShell"));
         } else {
             assert!(!interpreter.contains("PowerShell"));
-            assert!(interpreter.contains("does not execute"));
+            assert!(interpreter.contains("/bin/sh"));
         }
     }
 

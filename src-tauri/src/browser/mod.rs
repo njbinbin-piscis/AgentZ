@@ -213,6 +213,14 @@ impl Tool for GuardedBrowserTool {
         self.inner.input_schema()
     }
 
+    fn needs_confirmation(&self, input: &serde_json::Value) -> bool {
+        let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        matches!(
+            piscis_kernel::policy::gate::browser_action_risk(action),
+            piscis_kernel::policy::gate::BrowserActionRisk::HighRisk
+        )
+    }
+
     async fn call(&self, mut input: serde_json::Value, ctx: &ToolContext) -> Result<ToolResult> {
         let action = input
             .get("action")

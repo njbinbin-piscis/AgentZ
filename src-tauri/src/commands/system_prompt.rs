@@ -398,18 +398,33 @@ pub fn fish_system_prompt(workspace_root: &str, fish_name: &str, persona: &str) 
 
 pub fn command_security_section(policy_mode: &str) -> String {
     let mode = policy_mode.trim().to_ascii_lowercase();
+    let strict_sandbox = if cfg!(windows) {
+        "a Windows AppContainer"
+    } else if cfg!(target_os = "linux") {
+        "a Linux bubblewrap (bwrap) sandbox"
+    } else if cfg!(target_os = "macos") {
+        "a macOS Seatbelt (sandbox-exec) sandbox"
+    } else {
+        "an OS sandbox"
+    };
     let (name, body) = match mode.as_str() {
         "strict" => (
             "strict",
-            "shell and code_run run inside a Windows AppContainer with no network. Filesystem access is limited to the workspace.",
+            format!(
+                "shell and code_run run inside {strict_sandbox} with no network, and writes are limited to the workspace. Browser eval_js, cookies, downloads, and sensitive/internal URLs are blocked."
+            ),
         ),
         "dev" => (
             "dev",
-            "the sandbox is disabled. shell and code_run run as the current user, and the working directory may leave the workspace.",
+            "the sandbox is disabled. shell and code_run run directly as the current user with no OS sandbox, the working directory may leave the workspace, and browser eval_js/cookies/localhost URLs are allowed.".to_string(),
         ),
         _ => (
             "balanced",
-            "shell and code_run run as the current user with network access. The working directory stays inside the workspace. This is not an AppContainer.",
+            if cfg!(windows) {
+                "shell and code_run run as the current user with network access. The working directory stays inside the workspace. This is not an AppContainer. Browser read-only inspection is automatic; eval_js, cookies, and downloads require confirmation.".to_string()
+            } else {
+                "shell and code_run run as the current user with network access and process-group management. The working directory stays inside the workspace (no OS sandbox). Browser read-only inspection is automatic; eval_js, cookies, and downloads require confirmation.".to_string()
+            },
         ),
     };
     format!(
@@ -455,8 +470,18 @@ mod tests {
         let dev = command_security_section("dev");
         assert!(dev.contains("sandbox is disabled"));
         assert!(!dev.contains("Do not tell"));
-        assert!(command_security_section("strict").contains("AppContainer"));
-        assert!(command_security_section("balanced").contains("not an AppContainer"));
+        let strict = command_security_section("strict");
+        let balanced = command_security_section("balanced");
+        if cfg!(windows) {
+            assert!(strict.contains("AppContainer"));
+            assert!(balanced.contains("not an AppContainer"));
+        } else if cfg!(target_os = "linux") {
+            assert!(strict.contains("bubblewrap"));
+            assert!(balanced.contains("no OS sandbox"));
+        } else if cfg!(target_os = "macos") {
+            assert!(strict.contains("Seatbelt"));
+            assert!(balanced.contains("no OS sandbox"));
+        }
     }
 
     #[test]

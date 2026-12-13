@@ -18,6 +18,9 @@
 #[path = "proc_windows_sandbox.rs"]
 pub mod windows_sandbox;
 
+#[path = "proc_unix_sandbox.rs"]
+pub mod unix_sandbox;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

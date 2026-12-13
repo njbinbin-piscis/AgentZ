@@ -3485,7 +3485,9 @@ impl AgentLoop {
                 let destructive = msg.starts_with(crate::policy::gate::DESTRUCTIVE_WARNING_PREFIX);
                 let user_disabled = !destructive
                     && match name {
-                        "shell" | "bash" | "powershell" | "powershell_query" => !confirm_shell,
+                        "shell" | "bash" | "powershell" | "powershell_query" | "code_run" => {
+                            !confirm_shell
+                        }
                         "file_write" | "file_edit" => !confirm_file_write,
                         _ => false,
                     };

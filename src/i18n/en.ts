@@ -846,11 +846,11 @@ const en = {
     maxIterationsHint:
       "Maximum model/tool iterations in one Agent task. Default: 200; the task stops safely at the limit.",
     policyMode: "Security level",
-    policyStrict: "Strict (sandboxed · no network · block risky operations)",
-    policyBalanced: "Balanced (networked · working directory pinned to the project, recommended)",
-    policyDev: "Developer (sandbox disabled · run as current user · auto-allow tools)",
+    policyStrict: "Strict (OS sandbox · no network · block eval_js, cookies & risky ops)",
+    policyBalanced: "Balanced (networked · workspace-pinned · confirm eval_js & risky ops, recommended)",
+    policyDev: "Developer (no sandbox · unrestricted cwd · auto-allow tools & eval_js)",
     policyModeHint:
-      "The security level also sets the shell / code_run sandbox: Strict = AppContainer with no network; Balanced = run as the current user with access to the network, local services and toolchain caches, working directory still pinned to the project; Developer = sandbox disabled, commands run as the current user and the working directory may leave the project.",
+      "Controls command sandboxing, filesystem scope, and browser permissions: Strict = OS sandbox with no network (Windows AppContainer / Linux bubblewrap / macOS Seatbelt) and blocks browser eval_js, cookies, and internal URLs; Balanced = current user with network, working directory pinned to the project, read-only browser inspection auto-allowed while eval_js/cookies prompt for confirmation; Developer = no sandbox at all, commands and files can leave the project, and tools/eval_js/localhost are auto-allowed (only destructive commands like rm -rf / git reset --hard still prompt).",
     confirmShellCommands: "Ask for confirmation before running Shell commands",
     confirmShellCommandsHint:
       "When unchecked, the Agent can run sandboxed Shell and script commands without per-call prompts (ideal for long-horizon automation).",

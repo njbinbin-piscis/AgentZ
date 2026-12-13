@@ -1,20 +1,15 @@
-#[cfg(windows)]
 use super::output::extract_error_lines;
 use crate::agent::tool::{Tool, ToolContext, ToolResult};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-#[cfg(windows)]
 use std::ffi::OsString;
-#[cfg(windows)]
 use std::path::PathBuf;
-#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
 /// Keep head + tail of each stream; long build logs are rarely useful in full.
-#[cfg(windows)]
 const MAX_STREAM_BYTES: usize = 64 * 1024; // 64 KB capture per stream (presentation truncates lower)
 
 #[derive(Default)]
@@ -33,7 +28,7 @@ impl Tool for CodeRunTool {
         return "Run commands on Windows. Network and isolation follow the user's security level in Settings: strict = Windows AppContainer with no network and filesystem limited to the workspace; balanced = current user with network, working directory pinned inside the workspace; dev = sandbox disabled, current user. The command is cmd.exe syntax, passed through unchanged with UTF-8 output: double quotes work as usual (python -c \"print('hi')\", node -e \"console.log(1)\"), && / || / & / | / > chain and redirect, %VAR% expands, ! is literal. For PowerShell syntax use the shell tool. Set cwd to the workspace root with \".\", not a drive-letter path. Examples: command=\"cargo test\", cwd=\".\" ; command=\"python main.py\", cwd=\".\" ; command=\"npm run build\", cwd=\".\".";
 
         #[cfg(not(windows))]
-        "Unavailable: this platform does not have an enabled operating-system command sandbox. Foreground commands are not executed."
+        "Run build, test, and script commands via /bin/sh. Network and isolation follow the user's security level in Settings: strict = OS sandbox (Linux bubblewrap / macOS Seatbelt) with no network and writes limited to workspace_root and /tmp; balanced = current user with network, working directory pinned inside workspace_root; dev = sandbox disabled, current user, working directory may leave workspace_root. Examples: command=\"cargo test\", cwd=\".\" ; command=\"python3 main.py\", cwd=\".\" ; command=\"npm run build\", cwd=\".\"."
     }
 
     fn input_schema(&self) -> Value {
@@ -42,7 +37,7 @@ impl Tool for CodeRunTool {
         let command_description = if cfg!(windows) {
             "cmd.exe command, for example \"cargo test\", \"python main.py\", \"npm run build\". Not PowerShell: `$variables` and `@'` here-strings fail here; use the shell tool with interpreter powershell. Do not pass a file path to `python -m unittest`; use `python -m unittest discover -s <directory>` or `python <file.py>`."
         } else {
-            "Command for an explicit background run via /bin/sh, for example \"cargo test\" or \"python main.py\". Foreground code_run does not execute on this platform. Do not pass a file path to `python -m unittest`; use `python -m unittest discover -s <directory>` or `python <file.py>`."
+            "Command executed via /bin/sh, for example \"cargo test\", \"python3 main.py\", or \"npm run build\". Do not pass a file path to `python -m unittest`; use `python -m unittest discover -s <directory>` or `python <file.py>`."
         };
         json!({
             "type": "object",
@@ -133,40 +128,184 @@ impl Tool for CodeRunTool {
             .min(MAX_TIMEOUT_SECS);
 
         #[cfg(not(windows))]
-        {
-            // See shell.rs: foreground stays refused without an OS sandbox;
-            // explicit background work runs registered via /bin/sh.
+        let (exit_code, stdout_bytes, stderr_bytes, duration_ms, mut report) = {
+            let workspace_root = match ctx.workspace_root.canonicalize() {
+                Ok(root) => root,
+                Err(error) => {
+                    return recovery_error(
+                        format!("Sandbox workspace is unavailable: {error}"),
+                        ctx,
+                        false,
+                    )
+                }
+            };
+            let sandbox_mode = ctx.settings.sandbox_mode;
+            let sandbox_disabled = sandbox_mode == crate::agent::tool::SandboxMode::Disabled;
+            let cwd = match cwd.canonicalize() {
+                Ok(cwd)
+                    if cwd.is_dir()
+                        && (sandbox_disabled || cwd.starts_with(&workspace_root)) =>
+                {
+                    cwd
+                }
+                Ok(_) => {
+                    return recovery_error(
+                        "Sandbox working directory must be an existing directory inside workspace_root.",
+                        ctx,
+                        false,
+                    )
+                }
+                Err(error) => {
+                    return recovery_error(
+                        format!("Sandbox working directory is unavailable: {error}"),
+                        ctx,
+                        false,
+                    )
+                }
+            };
+            let env_overrides = input["env"]
+                .as_object()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            value
+                                .as_str()
+                                .map(|value| (OsString::from(key), OsString::from(value)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let timeout = Duration::from_secs(timeout_secs);
+            let cancel = ctx.cancel.clone();
             let bg_params = super::background_process::parse_bg_params(&input);
-            if !bg_params.detached {
-                let _ = (command, cwd, timeout_secs, ctx);
-                return recovery_error(
-                    "Command execution refused: operating-system containment is unavailable on this platform.", ctx, false);
-            }
-            let Some(registry) = self.background_registry.clone() else {
+            let bg_registry = self.background_registry.clone();
+            if bg_params.detached && bg_registry.is_none() {
                 return recovery_error(
                     "Background execution is not configured by this host; run the command in the foreground instead.",
                     ctx,
                     false,
                 );
-            };
-            let spec = super::background_process::bg_spec(
+            }
+            let bg_spec = super::background_process::bg_spec(
                 ctx,
                 command.chars().take(200).collect::<String>(),
                 cwd.to_string_lossy().into_owned(),
                 &bg_params,
             );
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg("-c").arg(command).current_dir(&cwd);
-            return match super::background_process::spawn_command_detached(&registry, spec, cmd) {
-                Ok(entry) => Ok(super::background_process::detached_result(
-                    &entry,
-                    true,
-                    &[],
-                    &[],
-                )),
-                Err(error) => recovery_error(error, ctx, false),
+            let bg_detached = bg_params.detached;
+            let managed = bg_registry.map(|registry| {
+                crate::proc::unix_sandbox::UnixManagedBackground {
+                    registry,
+                    spec: bg_spec,
+                    detached: bg_detached,
+                }
+            });
+            let command_owned = command.to_string();
+            let worker_workspace_root = workspace_root.clone();
+            let worker_cwd = cwd.clone();
+            let start = Instant::now();
+            let receipt = match ctx.owned_completion().register() {
+                Ok(receipt) => receipt,
+                Err(error) => return recovery_error(error, ctx, false),
             };
-        }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let spawn_res = std::thread::Builder::new()
+                .name("code-run-unix".to_string())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::proc::unix_sandbox::run_unix_command_managed(
+                            "/bin/sh",
+                            &command_owned,
+                            &worker_workspace_root,
+                            &worker_cwd,
+                            timeout,
+                            cancel,
+                            &env_overrides,
+                            MAX_STREAM_BYTES,
+                            sandbox_mode,
+                            managed,
+                        )
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("code_run worker panicked unexpectedly"))
+                    });
+                    receipt.complete(
+                        result
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|_| "code_run cleanup unconfirmed".into()),
+                    );
+                    let _ = tx.send(result);
+                });
+            if let Err(error) = spawn_res {
+                return recovery_error(
+                    format!("Failed to spawn code_run worker thread: {error}"),
+                    ctx,
+                    false,
+                );
+            }
+            let run_result = rx.await;
+            let duration_ms = start.elapsed().as_millis() as u64;
+            if let Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Detached {
+                entry,
+                stdout_so_far,
+                stderr_so_far,
+            })) = &run_result
+            {
+                return Ok(super::background_process::detached_result(
+                    entry,
+                    bg_detached,
+                    stdout_so_far,
+                    stderr_so_far,
+                ));
+            }
+            let output = match run_result {
+                Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Completed(output))) => output,
+                Ok(Ok(crate::proc::unix_sandbox::UnixManagedResult::Detached { .. })) => {
+                    unreachable!("detached handled above")
+                }
+                Ok(Err(error)) => {
+                    return recovery_error(
+                        sandbox_mode.setup_failure(format!("{error:#}")),
+                        ctx,
+                        false,
+                    )
+                }
+                Err(error) => {
+                    return recovery_error(
+                        format!("Command worker failed: {error}"),
+                        ctx,
+                        true,
+                    )
+                }
+            };
+            let report = output.recovery_report(recovery_operation_id(ctx))?;
+            if output.timed_out {
+                return report
+                    .attach(ToolResult::err(format!(
+                        "Command timed out after {timeout_secs}s; {}.",
+                        sandbox_mode.stop_note()
+                    )))
+                    .map_err(anyhow::Error::msg);
+            }
+            if output.cancelled {
+                return report
+                    .attach(ToolResult::err(format!(
+                        "Command was cancelled; {}.",
+                        sandbox_mode.stop_note()
+                    )))
+                    .map_err(anyhow::Error::msg);
+            }
+            (
+                output.exit_code,
+                output.stdout,
+                output.stderr,
+                duration_ms,
+                report,
+            )
+        };
 
         #[cfg(windows)]
         let (exit_code, stdout_bytes, stderr_bytes, duration_ms, mut report) = {
@@ -359,7 +498,6 @@ impl Tool for CodeRunTool {
             )
         };
 
-        #[cfg(windows)]
         {
             let stdout_raw = super::output::decode_process_output(&stdout_bytes);
             let stderr_raw = super::output::decode_process_output(&stderr_bytes);
@@ -427,8 +565,6 @@ impl Tool for CodeRunTool {
 
 /// Heuristic diagnosis for common build/test failure patterns.
 /// `No module named 'C:\...\file.py'` is a path passed to `python -m`, not a missing package.
-/// Only the Windows command runner calls this. Tests compile it on every OS.
-#[cfg(any(windows, test))]
 fn quoted_module_looks_like_path(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let Some(at) = lower.find("no module named") else {
@@ -450,7 +586,6 @@ fn quoted_module_looks_like_path(output: &str) -> bool {
 }
 
 /// cmd.exe does not treat these as syntax; they are PowerShell.
-#[cfg(any(windows, test))]
 fn looks_like_powershell(text: &str) -> bool {
     text.contains('$') || text.contains("@'") || text.contains("@\"")
 }
@@ -593,7 +728,6 @@ fn has_powershell_variable_token(command: &str) -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
 fn diagnose(output: &str, command: &str) -> Option<String> {
     let out_lower = output.to_lowercase();
     let cmd_lower = command.to_lowercase();
@@ -718,12 +852,13 @@ mod tests {
     fn code_run_discloses_supported_os_sandbox_boundary() {
         let tool = CodeRunTool::default();
         let description = tool.description();
+        assert!(description.contains("security level in Settings"));
+        assert!(description.contains("sandbox disabled"));
         if cfg!(windows) {
             assert!(description.contains("Windows AppContainer"));
-            assert!(description.contains("security level in Settings"));
-            assert!(description.contains("sandbox disabled"));
         } else {
-            assert!(description.contains("Commands are not executed"));
+            assert!(description.contains("bubblewrap"));
+            assert!(description.contains("Seatbelt"));
         }
         let command = tool.input_schema()["properties"]["command"]["description"]
             .as_str()

@@ -462,11 +462,11 @@ fn builtin_tool_catalog() -> Vec<BuiltinToolInfo> {
 fn command_sandbox_catalog_hint() -> &'static str {
     #[cfg(windows)]
     {
-        "Command execution follows the Settings security level: strict = Windows AppContainer with no network; balanced = current user with the working directory pinned to the workspace; dev = sandbox disabled. Other platforms and elevated commands are unavailable."
+        "Command execution follows the Settings security level: strict = Windows AppContainer with no network; balanced = current user with the working directory pinned to the workspace; dev = sandbox disabled. Elevated commands are unavailable."
     }
     #[cfg(not(windows))]
     {
-        "Unavailable: commands are not executed because an operating-system sandbox is unavailable on this platform."
+        "Command execution follows the Settings security level: strict = OS sandbox (Linux bubblewrap / macOS Seatbelt) with no network; balanced = current user with the working directory pinned to the workspace; dev = sandbox disabled. Elevated commands are unavailable."
     }
 }
 
@@ -529,7 +529,10 @@ mod smoke_tests {
             }
         } else {
             for tool in [code_run, shell] {
-                assert!(tool.hint.contains("commands are not executed"));
+                assert!(tool.hint.contains("bubblewrap"));
+                assert!(tool.hint.contains("Seatbelt"));
+                assert!(tool.hint.contains("security level"));
+                assert!(tool.hint.contains("sandbox disabled"));
             }
         }
     }

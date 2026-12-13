@@ -831,11 +831,11 @@ const zh = {
     maxIterationsHint:
       "一次 Agent 任务最多可进行多少轮模型/工具迭代。默认 200；达到上限会安全停止。",
     policyMode: "安全级别",
-    policyStrict: "严格（沙箱隔离 · 无网络 · 阻止高风险操作）",
-    policyBalanced: "均衡（联网运行 · 工作目录锁定在项目内，推荐）",
-    policyDev: "开发者（禁用沙箱 · 以当前用户运行 · 自动允许工具）",
+    policyStrict: "严格（OS 沙箱 · 无网络 · 禁止 eval_js / Cookie 与高危操作）",
+    policyBalanced: "均衡（联网运行 · 目录锁定项目内 · eval_js 与高危操作需确认，推荐）",
+    policyDev: "开发者（不使用沙箱 · 不限工作目录 · 自动放行工具与 eval_js）",
     policyModeHint:
-      "安全级别同时决定 shell / code_run 的沙箱强度：严格 = AppContainer 隔离且无网络；均衡 = 以当前用户身份运行，可访问网络、本机服务与工具链缓存，工作目录仍锁定在项目内；开发者 = 禁用沙箱，命令以当前用户身份运行，工作目录可离开当前项目。",
+      "安全级别统一控制命令沙箱、文件范围与浏览器权限：严格 = 系统级沙箱且断网（Windows AppContainer / Linux bubblewrap / macOS Seatbelt），同时禁止浏览器 eval_js、Cookie 操作与内网地址；均衡 = 以当前用户联网运行、工作目录锁定项目内，浏览器只读观测自动放行、eval_js 与 Cookie 操作需确认；开发者 = 完全不使用沙箱，命令与文件可离开项目目录，工具、eval_js 与 localhost 全部自动放行（仅保留 rm -rf / git reset --hard 等不可逆误删提示）。",
     confirmShellCommands: "执行 Shell 与脚本命令前询问确认",
     confirmShellCommandsHint:
       "关闭后 Agent 可直接执行沙盒内 Shell 与脚本命令，无需每次弹窗授权，适合自动化长程任务。",

@@ -322,11 +322,27 @@ impl ApprovalHooks {
         self.auto_approval = auto_approval;
         self
     }
-    fn is_auto_approved(&self, tool_name: &str) -> bool {
-        if self.broker.is_always_allowed(tool_name) {
+    fn is_auto_approved(&self, tool_name: &str, input: &Value) -> bool {
+        if self.auto_approval.policy_mode.eq_ignore_ascii_case("dev") {
             return true;
         }
-        if self.auto_approval.policy_mode.eq_ignore_ascii_case("dev") {
+        if tool_name == "browser" {
+            let action = input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let scoped_key = format!("browser:{action}");
+            return evaluate_browser_auto_approval(
+                &self.auto_approval.policy_mode,
+                &self.auto_approval.always_allow_tools,
+                self.broker.is_always_allowed("browser"),
+                self.broker.is_always_allowed(&scoped_key),
+                &action,
+            );
+        }
+        if self.broker.is_always_allowed(tool_name) {
             return true;
         }
         let is_shell = matches!(
@@ -454,6 +470,7 @@ impl ApprovalHooks {
                 | "bash"
                 | "powershell"
                 | "powershell_query"
+                | "code_run"
                 | "browser"
                 | "uia"
                 | "com_invoke"
@@ -469,7 +486,7 @@ impl ApprovalHooks {
         if ordinary_file
             || internal
             || (!capability_tool && tool.is_read_only() && !tool.needs_confirmation(ev.input))
-            || self.is_auto_approved(ev.tool_name)
+            || self.is_auto_approved(ev.tool_name, ev.input)
         {
             return Ok(());
         }
@@ -522,8 +539,9 @@ impl ApprovalHooks {
             json!({"state":"waiting_permission"}),
         );
         // Event is a wakeup only. The card reads the immutable preview over protected IPC.
+        let approval_description = approval_card_description(ev.tool_name, ev.input);
         self.sink.emit_session(ev.session_id,"agent_event",json!({"type":"permission_request","request_id":intent.request_id,
-            "tool_name":ev.tool_name,"tool_input":Value::Null,"description":"Review the exact host-issued action",
+            "tool_name":ev.tool_name,"tool_input":Value::Null,"description":approval_description,
             "approval":{"digest":intent.digest,"taskId":intent.binding.task_id,"environmentId":intent.binding.environment_id,"expiresMs":intent.expires_ms}}));
         let decision = tokio::select! {
             result=tokio::time::timeout(Duration::from_secs(60),rx) => matches!(result,Ok(Ok(true))),
@@ -674,6 +692,84 @@ impl AgentHooks for ApprovalHooks {
         self.next.on_context_event(ev).await;
     }
 }
+fn evaluate_browser_auto_approval(
+    policy_mode: &str,
+    always_allow_tools: &[String],
+    broker_allows_browser: bool,
+    broker_allows_scoped: bool,
+    action: &str,
+) -> bool {
+    if policy_mode.eq_ignore_ascii_case("dev") {
+        return true;
+    }
+    let normalized = action.trim().to_ascii_lowercase();
+    let risk = piscis_kernel::policy::gate::browser_action_risk(&normalized);
+    let is_strict = policy_mode.eq_ignore_ascii_case("strict");
+    let scoped_key = format!("browser:{normalized}");
+    match risk {
+        piscis_kernel::policy::gate::BrowserActionRisk::ReadOnly => {
+            if !is_strict {
+                return true;
+            }
+            broker_allows_browser
+                || broker_allows_scoped
+                || always_allow_tools.iter().any(|allowed| {
+                    let trimmed = allowed.trim();
+                    trimmed == "*"
+                        || trimmed.eq_ignore_ascii_case("browser")
+                        || trimmed.eq_ignore_ascii_case(&scoped_key)
+                })
+        }
+        piscis_kernel::policy::gate::BrowserActionRisk::Interactive => {
+            broker_allows_browser
+                || broker_allows_scoped
+                || always_allow_tools.iter().any(|allowed| {
+                    let trimmed = allowed.trim();
+                    trimmed == "*"
+                        || trimmed.eq_ignore_ascii_case("browser")
+                        || trimmed.eq_ignore_ascii_case(&scoped_key)
+                })
+        }
+        piscis_kernel::policy::gate::BrowserActionRisk::HighRisk => {
+            // High-risk actions (eval_js, cookies, downloads) are NOT silently
+            // covered by a broad `browser` allowlist entry in balanced/strict mode;
+            // require explicit `browser:<action>`, `browser:high_risk`, or `*`.
+            broker_allows_scoped
+                || always_allow_tools.iter().any(|allowed| {
+                    let trimmed = allowed.trim();
+                    trimmed == "*"
+                        || trimmed.eq_ignore_ascii_case("browser:high_risk")
+                        || trimmed.eq_ignore_ascii_case(&scoped_key)
+                })
+        }
+    }
+}
+
+fn approval_card_description(tool_name: &str, input: &Value) -> String {
+    if tool_name == "browser" {
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return match action.as_str() {
+            "eval_js" => {
+                "Browser action 'eval_js' executes JavaScript inside the active page context."
+                    .into()
+            }
+            "get_cookies" | "set_cookie" | "clear_cookies" => format!(
+                "Browser action '{action}' reads or modifies browser session cookies."
+            ),
+            "download_file" => {
+                "Browser action 'download_file' saves remote content to disk.".into()
+            }
+            _ => "Review the exact host-issued browser action".into(),
+        };
+    }
+    "Review the exact host-issued action".into()
+}
+
 fn invocation_key(ev: &ToolHookEvent<'_>) -> String {
     let identity = json!([
         ev.session_id,
@@ -1330,5 +1426,75 @@ mod tests {
                 "provider must not receive out-of-scope path"
             );
         }
+    }
+
+    #[test]
+    fn browser_auto_approval_respects_policy_tiers_and_high_risk_actions() {
+        let empty: Vec<String> = vec![];
+        let allow_browser = vec!["browser".to_string()];
+        let allow_eval_js = vec!["browser:eval_js".to_string()];
+        let allow_all = vec!["*".to_string()];
+
+        // Balanced: read-only observations auto-approve; interactive & high-risk do not.
+        assert!(evaluate_browser_auto_approval(
+            "balanced", &empty, false, false, "snapshot"
+        ));
+        assert!(evaluate_browser_auto_approval(
+            "balanced", &empty, false, false, "screenshot"
+        ));
+        assert!(!evaluate_browser_auto_approval(
+            "balanced", &empty, false, false, "click"
+        ));
+        assert!(!evaluate_browser_auto_approval(
+            "balanced", &empty, false, false, "eval_js"
+        ));
+
+        // Broad `browser` allow covers interactive clicks, but NOT eval_js or cookies.
+        assert!(evaluate_browser_auto_approval(
+            "balanced",
+            &allow_browser,
+            true,
+            false,
+            "click"
+        ));
+        assert!(!evaluate_browser_auto_approval(
+            "balanced",
+            &allow_browser,
+            true,
+            false,
+            "eval_js"
+        ));
+        assert!(!evaluate_browser_auto_approval(
+            "balanced",
+            &allow_browser,
+            true,
+            false,
+            "set_cookie"
+        ));
+
+        // Explicit `browser:eval_js` or `*` unlocks eval_js.
+        assert!(evaluate_browser_auto_approval(
+            "balanced",
+            &allow_eval_js,
+            false,
+            false,
+            "eval_js"
+        ));
+        assert!(evaluate_browser_auto_approval(
+            "balanced", &allow_all, false, false, "eval_js"
+        ));
+
+        // Strict: even read-only requires explicit allow.
+        assert!(!evaluate_browser_auto_approval(
+            "strict", &empty, false, false, "snapshot"
+        ));
+
+        // Dev: zero friction, all browser actions including eval_js & cookies auto-approved.
+        assert!(evaluate_browser_auto_approval(
+            "dev", &empty, false, false, "eval_js"
+        ));
+        assert!(evaluate_browser_auto_approval(
+            "dev", &empty, false, false, "set_cookie"
+        ));
     }
 }
