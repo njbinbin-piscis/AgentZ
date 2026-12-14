@@ -5,6 +5,14 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-14
+
+### Added
+
+- **Provider-grouped multi-model LLM management.** Settings now groups configured models into per-provider cards by `(provider, normalized base_url)` with one shared provider type, base URL, and API key per card, while remaining 100% backward-compatible with existing `llm_providers` configs and backend secret-reference isolation. Newly enabled sibling models automatically inherit the provider's saved API key on the backend without echoing secrets to the UI.
+- **`/models` auto-discovery and multi-select picker.** Added the `llm_fetch_models` Tauri command supporting OpenAI-compatible (`GET <base>/models`), Anthropic-compatible (`GET <base>/v1/models`), and Ollama (`{ models: [...] }`) payloads, reusing saved backend secret references when available. Both provider cards and the main model form include an inline searchable `/models` picker with batch select/unselect and manual model ID fallback.
+- **Custom Anthropic-compatible API endpoints (`anthropic_custom`).** Added a dedicated `anthropic_custom` provider preset and enabled custom `base_url` editing for both `anthropic` and `anthropic_custom` across desktop settings, key storage, and the remote LLM proxy (including `/v1/messages` URL normalization).
+
 ## [1.1.1] - 2026-12-14
 
 ### Fixed
