@@ -4325,6 +4325,11 @@ impl AgentLoop {
         // still terminates.
         const THINKING_NUDGE_MAX: usize = 2;
         let mut thinking_nudge_count: usize = 0;
+        // A completely empty LLM reply (neither text nor tool calls) must not
+        // silently terminate the turn or poison history with an empty assistant
+        // message. Retry up to two times before exiting cleanly.
+        const EMPTY_REPLY_RETRY_MAX: usize = 2;
+        let mut empty_reply_retry_count: usize = 0;
         let mut rolling_summary_version = 0i64;
         let mut cumulative_input_tokens = 0i64;
         let mut cumulative_output_tokens = 0i64;
@@ -5120,9 +5125,72 @@ impl AgentLoop {
                 break;
             }
 
-            // If no tool calls, check for unfinished plan_todo items before exiting.
-            // If any todo is still in_progress or pending, inject a reminder and continue.
+            // If no tool calls, check for empty / thinking-only / unfinished plan_todo items before exiting.
             if tool_calls.is_empty() {
+                if raw_text.trim().is_empty() {
+                    if empty_reply_retry_count < EMPTY_REPLY_RETRY_MAX {
+                        empty_reply_retry_count += 1;
+                        warn!(
+                            "LLM returned empty response (no text, no tool calls), retrying ({}/{})",
+                            empty_reply_retry_count, EMPTY_REPLY_RETRY_MAX
+                        );
+                        let _ = event_tx
+                            .send(AgentEvent::Notice {
+                                message: format!(
+                                    "模型返回了空响应，正在自动重试（{}/{}）…",
+                                    empty_reply_retry_count, EMPTY_REPLY_RETRY_MAX
+                                ),
+                                code: Some("empty_reply_retry".to_string()),
+                                details: Some(serde_json::json!({
+                                    "attempt": empty_reply_retry_count,
+                                    "max": EMPTY_REPLY_RETRY_MAX,
+                                })),
+                            })
+                            .await;
+                        if empty_reply_retry_count == EMPTY_REPLY_RETRY_MAX {
+                            // Attempt 1 retried the exact context (transient proxy blip);
+                            // if the model returned empty a second time, inject a gentle
+                            // continuation nudge without persisting any empty assistant msg.
+                            let nudge = "系统提示：你上一轮返回了空响应（既没有调用工具也没有给出回答）。\
+                                 请继续执行任务：需要信息就调用工具，信息足够就直接写出结论。";
+                            let nudge_msg = LlmMessage {
+                                role: "user".into(),
+                                content: MessageContent::text(nudge),
+                            };
+                            new_messages.push(nudge_msg.clone());
+                            messages.push(nudge_msg.clone());
+                            self.persist_message(&ctx.session_id, &nudge_msg, turn_index)
+                                .await;
+                        }
+                        let cancel_for_sleep = Arc::clone(&cancel);
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                loop {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                    if cancel_for_sleep.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                            } => { break 'iterations; }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                        }
+                        continue 'iterations;
+                    }
+                    warn!(
+                        "LLM returned empty response {} times in a row; ending turn without persisting empty assistant message",
+                        empty_reply_retry_count + 1
+                    );
+                    let _ = event_tx
+                        .send(AgentEvent::Notice {
+                            message: "模型连续多次返回空响应（无文本也无工具调用），本轮已终止；请检查上游代理/模型状态后重试。".to_string(),
+                            code: Some("empty_reply_exhausted".to_string()),
+                            details: None,
+                        })
+                        .await;
+                    break;
+                }
+
                 if thinking_only && thinking_nudge_count < THINKING_NUDGE_MAX {
                     thinking_nudge_count += 1;
                     warn!(
@@ -5203,15 +5271,20 @@ impl AgentLoop {
                         .await;
                     // Continue the loop (don't break)
                 } else {
-                    // All todos are done (or no plan exists) — normal exit
-                    let asst_msg = LlmMessage {
-                        role: "assistant".into(),
-                        content: MessageContent::text(&text_buf),
-                    };
-                    new_messages.push(asst_msg.clone());
-                    messages.push(asst_msg.clone());
-                    self.persist_message(&ctx.session_id, &asst_msg, turn_index)
-                        .await;
+                    // All todos are done (or no plan exists) — normal exit.
+                    // Never persist an empty assistant turn (e.g. exhausted thinking-only
+                    // retries) because empty assistant messages poison subsequent turns on
+                    // Anthropic-compatible APIs.
+                    if !text_buf.trim().is_empty() {
+                        let asst_msg = LlmMessage {
+                            role: "assistant".into(),
+                            content: MessageContent::text(&text_buf),
+                        };
+                        new_messages.push(asst_msg.clone());
+                        messages.push(asst_msg.clone());
+                        self.persist_message(&ctx.session_id, &asst_msg, turn_index)
+                            .await;
+                    }
                     break;
                 }
             }
@@ -8357,6 +8430,85 @@ mod tests {
         .await;
         assert_eq!(calls, 3, "two nudges, then the third thinking reply ends the turn");
         assert!(visible.is_empty(), "thinking text must not become the answer");
+    }
+
+    struct EmptyThenAnswerScript {
+        calls: Arc<AtomicUsize>,
+        empty_count: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmClient for EmptyThenAnswerScript {
+        async fn stream(
+            &self,
+            _req: crate::llm::LlmRequest,
+            _tx: mpsc::Sender<crate::llm::LlmChunk>,
+        ) -> anyhow::Result<()> {
+            unreachable!("test runs with streaming disabled")
+        }
+
+        async fn complete(
+            &self,
+            _req: crate::llm::LlmRequest,
+        ) -> anyhow::Result<crate::llm::LlmResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let content = if n < self.empty_count {
+                String::new()
+            } else {
+                "Recovered answer after empty reply.".to_string()
+            };
+            Ok(crate::llm::LlmResponse {
+                content,
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 5,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_reply_retries_automatically_and_never_persists_empty_assistant_message() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let budget = crate::agent::harness::LayeredBudget::from_context_window(
+            TIER_TEST_CONTEXT_WINDOW,
+            TIER_TEST_MAX_TOKENS,
+        );
+        let agent = tier_agent(
+            EmptyThenAnswerScript {
+                calls: calls.clone(),
+                empty_count: 1,
+            },
+            None,
+            budget,
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut ctx = tier_tool_context("empty-reply-recover".into());
+        ctx.max_iterations = Some(5);
+        let result = agent
+            .run(
+                vec![make_text_msg("user", "继续检查")],
+                event_tx,
+                cancel,
+                ctx,
+            )
+            .await
+            .expect("empty reply recovery run");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut visible = String::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentEvent::TextDelta { delta } = event {
+                visible.push_str(&delta);
+            }
+        }
+        assert_eq!(visible, "Recovered answer after empty reply.");
+        assert!(
+            result
+                .0
+                .iter()
+                .all(|m| !(m.role == "assistant" && m.content.as_text().trim().is_empty())),
+            "empty assistant messages must not be added to session history"
+        );
     }
 
     #[tokio::test]

@@ -1053,7 +1053,7 @@ impl LlmClient for OpenAiClient {
         let response = self.post_chat(&req_stream).await?;
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
         // tool call accumulation: index -> (id, name, args_buf)
         let mut tool_bufs: std::collections::HashMap<usize, (String, String, String)> =
             std::collections::HashMap::new();
@@ -1066,6 +1066,99 @@ impl LlmClient for OpenAiClient {
         // providers omit it once everything has already been sent) — only
         // the former is flagged as `protocol_error`.
         let mut any_output_sent = false;
+        let mut saw_done = false;
+
+        async fn process_openai_sse_line(
+            line: &str,
+            tool_bufs: &mut std::collections::HashMap<usize, (String, String, String)>,
+            input_tokens: &mut u32,
+            output_tokens: &mut u32,
+            any_output_sent: &mut bool,
+            saw_done: &mut bool,
+            tx: &Sender<LlmChunk>,
+        ) -> Result<()> {
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:").map(str::trim_start) else {
+                return Ok(());
+            };
+            if data == "[DONE]" {
+                *saw_done = true;
+                if !tool_bufs.is_empty() {
+                    *any_output_sent = true;
+                }
+                emit_buffered_tool_calls(tool_bufs, tx).await;
+                let _ = tx
+                    .send(LlmChunk::Done {
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                    })
+                    .await;
+                return Ok(());
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+                    let err_msg = err_val
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    let msg = format!("OpenAI stream error: {err_msg}");
+                    tracing::warn!("{}", msg);
+                    let _ = tx.send(LlmChunk::Error(msg.clone())).await;
+                    return Err(anyhow!(msg));
+                }
+                // Usage
+                if let Some(usage) = val.get("usage") {
+                    *input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0) as u32;
+                    *output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0) as u32;
+                }
+
+                if let Some(choices) = val["choices"].as_array() {
+                    for choice in choices {
+                        let delta = &choice["delta"];
+
+                        // Text delta
+                        if let Some(text) = delta["content"].as_str() {
+                            if !text.is_empty() {
+                                *any_output_sent = true;
+                                let _ = tx.send(LlmChunk::TextDelta(text.to_string())).await;
+                            }
+                        }
+
+                        // Tool calls
+                        if let Some(tool_calls) = delta["tool_calls"].as_array() {
+                            for tc in tool_calls {
+                                *any_output_sent = true;
+                                let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                                let entry = tool_bufs
+                                    .entry(idx)
+                                    .or_insert_with(|| (String::new(), String::new(), String::new()));
+                                // id/name may arrive in a later delta than the first.
+                                if entry.0.is_empty() {
+                                    if let Some(id) = tc["id"].as_str() {
+                                        entry.0 = id.to_string();
+                                    }
+                                }
+                                if entry.1.is_empty() {
+                                    if let Some(n) = tc["function"]["name"].as_str() {
+                                        entry.1 = n.to_string();
+                                    }
+                                }
+                                if let Some(args) = tc["function"]["arguments"].as_str() {
+                                    entry.2.push_str(args);
+                                }
+                            }
+                        }
+
+                        // Finish reason
+                        if let Some("tool_calls") = choice["finish_reason"].as_str() {
+                            emit_buffered_tool_calls(tool_bufs, tx).await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
 
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
@@ -1076,77 +1169,41 @@ impl LlmClient for OpenAiClient {
                     return Err(anyhow::anyhow!("error decoding response body: {}", e));
                 }
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            byte_buf.extend_from_slice(&chunk);
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-
-                if let Some(data) = line.strip_prefix("data: ") {
-                    if data == "[DONE]" {
-                        // Drain any tool calls that arrived before [DONE]
-                        emit_buffered_tool_calls(&mut tool_bufs, &tx).await;
-                        let _ = tx
-                            .send(LlmChunk::Done {
-                                input_tokens,
-                                output_tokens,
-                            })
-                            .await;
-                        return Ok(());
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(data) {
-                        // Usage
-                        if let Some(usage) = val.get("usage") {
-                            input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0) as u32;
-                            output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0) as u32;
-                        }
-
-                        if let Some(choices) = val["choices"].as_array() {
-                            for choice in choices {
-                                let delta = &choice["delta"];
-
-                                // Text delta
-                                if let Some(text) = delta["content"].as_str() {
-                                    if !text.is_empty() {
-                                        any_output_sent = true;
-                                        let _ =
-                                            tx.send(LlmChunk::TextDelta(text.to_string())).await;
-                                    }
-                                }
-
-                                // Tool calls
-                                if let Some(tool_calls) = delta["tool_calls"].as_array() {
-                                    for tc in tool_calls {
-                                        any_output_sent = true;
-                                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                                        let entry = tool_bufs
-                                            .entry(idx)
-                                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                                        // id/name may arrive in a later delta than the first.
-                                        if entry.0.is_empty() {
-                                            if let Some(id) = tc["id"].as_str() {
-                                                entry.0 = id.to_string();
-                                            }
-                                        }
-                                        if entry.1.is_empty() {
-                                            if let Some(n) = tc["function"]["name"].as_str() {
-                                                entry.1 = n.to_string();
-                                            }
-                                        }
-                                        if let Some(args) = tc["function"]["arguments"].as_str() {
-                                            entry.2.push_str(args);
-                                        }
-                                    }
-                                }
-
-                                // Finish reason
-                                if let Some("tool_calls") = choice["finish_reason"].as_str() {
-                                    emit_buffered_tool_calls(&mut tool_bufs, &tx).await;
-                                }
-                            }
-                        }
-                    }
+            while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = byte_buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw_line);
+                process_openai_sse_line(
+                    &line,
+                    &mut tool_bufs,
+                    &mut input_tokens,
+                    &mut output_tokens,
+                    &mut any_output_sent,
+                    &mut saw_done,
+                    &tx,
+                )
+                .await?;
+                if saw_done {
+                    return Ok(());
                 }
+            }
+        }
+
+        if !byte_buf.is_empty() {
+            let line = String::from_utf8_lossy(&byte_buf);
+            process_openai_sse_line(
+                &line,
+                &mut tool_bufs,
+                &mut input_tokens,
+                &mut output_tokens,
+                &mut any_output_sent,
+                &mut saw_done,
+                &tx,
+            )
+            .await?;
+            if saw_done {
+                return Ok(());
             }
         }
 

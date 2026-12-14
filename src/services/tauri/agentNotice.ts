@@ -40,6 +40,14 @@ export function agentNoticeText(t: TFunction, notice: AgentNotice): string {
       if (from && to) return t("chat.noticeModelFallback", { from, to });
       break;
     }
+    case "empty_reply_retry": {
+      const attempt = detail(notice.details, "attempt");
+      const max = detail(notice.details, "max");
+      if (attempt && max) return t("chat.noticeEmptyReplyRetry", { attempt, max });
+      break;
+    }
+    case "empty_reply_exhausted":
+      return t("chat.noticeEmptyReplyExhausted");
     default:
       break;
   }

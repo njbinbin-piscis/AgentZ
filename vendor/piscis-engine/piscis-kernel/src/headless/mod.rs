@@ -178,6 +178,7 @@ pub async fn run_piscis_turn_cancellable(
         fallback_models,
         compaction,
         tool_settings,
+        client_options,
     ) = {
         let s = settings.lock().await;
         (
@@ -186,7 +187,7 @@ pub async fn run_piscis_turn_cancellable(
             s.active_api_key().to_string(),
             s.custom_base_url.clone(),
             s.workspace_root.clone(),
-            s.max_tokens.max(1024),
+            effective_headless_max_tokens(s.max_tokens),
             s.context_window,
             s.llm_read_timeout_secs.max(30),
             s.policy_mode.clone(),
@@ -197,6 +198,12 @@ pub async fn run_piscis_turn_cancellable(
             s.fallback_models.clone(),
             CompactionSettings::from_settings(&s),
             Arc::new(ToolSettings::from_settings(&s)),
+            llm::ClientOptions {
+                temperature: s.temperature,
+                top_p: s.top_p,
+                thinking: s.thinking,
+                session_id: None,
+            },
         )
     };
 
@@ -244,24 +251,16 @@ pub async fn run_piscis_turn_cancellable(
 
     // Load prior messages for context continuity (capped by a reasonable
     // upper bound — the harness's own compaction layer trims further).
+    // Skip empty rows (for example historical tool-only turns that used to be
+    // persisted as `""`) so providers never receive empty user/assistant turns.
     let mut llm_messages: Vec<LlmMessage> = {
         let db = db.lock().await;
-        db.get_messages_latest(&session_id, 500)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|m| {
-                let role = m.role;
-                let content = m.content;
-                if role == "user" || role == "assistant" {
-                    Some(LlmMessage {
-                        role,
-                        content: MessageContent::Blocks(vec![ContentBlock::Text { text: content }]),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        history_messages_from_pairs(
+            db.get_messages_latest(&session_id, 500)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.role, m.content)),
+        )
     };
     if llm_messages.is_empty() {
         // Fresh session — at minimum feed the current prompt.
@@ -272,7 +271,7 @@ pub async fn run_piscis_turn_cancellable(
     }
 
     // ── LLM client + harness ───────────────────────────────────────────
-    let client = llm::build_client_with_timeout(
+    let client = llm::build_client_with_options(
         &provider,
         &api_key,
         if base_url.is_empty() {
@@ -281,6 +280,7 @@ pub async fn run_piscis_turn_cancellable(
             Some(&base_url)
         },
         read_timeout,
+        client_options.with_session(&session_id),
     );
 
     let system_prompt = default_headless_system_prompt(
@@ -381,18 +381,20 @@ pub async fn run_piscis_turn_cancellable(
 
     let (streamed_text, stream_error) = collector.await.unwrap_or_default();
 
-    // Persist new messages to DB so subsequent turns see them.
+    // Persist new messages with visible text to DB so subsequent turns see
+    // them without polluting history with empty tool-only rows.
     if ok && !new_messages.is_empty() {
         let db = db.lock().await;
         for msg in &new_messages {
-            let role = &msg.role;
             let text = msg.content.as_text();
-            let _ = db.append_message(&session_id, role, &text);
+            if !text.trim().is_empty() {
+                let _ = db.append_message(&session_id, &msg.role, &text);
+            }
         }
     }
 
-    // Emit a final Done / Error to the sink so CLI consumers see a tidy
-    // end-of-stream marker even if the mpsc channel closed early.
+    // Emit a final Done / Error to the sink so CLI / desktop consumers see a
+    // tidy end-of-stream marker even if the mpsc channel closed early.
     if let Some(err) = error_msg.as_deref().or(stream_error.as_deref()) {
         event_sink.emit_session(
             &session_id,
@@ -400,7 +402,13 @@ pub async fn run_piscis_turn_cancellable(
             serde_json::json!({"ok": false, "error": err}),
         );
     } else {
-        event_sink.emit_session(&session_id, "agent_final", serde_json::json!({"ok": true}));
+        let was_cancelled = cancel.load(std::sync::atomic::Ordering::SeqCst);
+        let empty_reply = is_empty_headless_reply(was_cancelled, &new_messages, &streamed_text);
+        event_sink.emit_session(
+            &session_id,
+            "agent_final",
+            serde_json::json!({"ok": true, "empty_reply": empty_reply}),
+        );
     }
     let _ = std::io::stdout().flush();
 
@@ -468,9 +476,57 @@ fn default_headless_system_prompt(
     body
 }
 
+fn effective_headless_max_tokens(settings_max_tokens: u32) -> u32 {
+    if settings_max_tokens > 0 {
+        settings_max_tokens.max(1024)
+    } else {
+        8192
+    }
+}
+
+fn history_messages_from_pairs<I>(rows: I) -> Vec<LlmMessage>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    rows.into_iter()
+        .filter_map(|(role, content)| {
+            if (role == "user" || role == "assistant") && !content.trim().is_empty() {
+                Some(LlmMessage {
+                    role,
+                    content: MessageContent::Blocks(vec![ContentBlock::Text { text: content }]),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn is_empty_headless_reply(
+    was_cancelled: bool,
+    new_messages: &[LlmMessage],
+    streamed_text: &str,
+) -> bool {
+    if was_cancelled {
+        return false;
+    }
+    let final_assistant_visible = match new_messages.last() {
+        Some(m) if m.role == "assistant" => {
+            !crate::agent::loop_::visible_model_text(&m.content.as_text()).is_empty()
+        }
+        Some(_) => false,
+        None => !crate::agent::loop_::visible_model_text(streamed_text).is_empty(),
+    };
+    !final_assistant_visible
+}
+
 #[cfg(test)]
 mod sandbox_disclosure_tests {
-    use super::default_headless_system_prompt;
+    use super::{
+        default_headless_system_prompt, effective_headless_max_tokens, history_messages_from_pairs,
+        is_empty_headless_reply,
+    };
+    use crate::llm::{ContentBlock, LlmMessage, MessageContent};
 
     #[test]
     fn headless_prompt_distinguishes_file_scope_from_process_containment() {
@@ -480,5 +536,58 @@ mod sandbox_disclosure_tests {
             prompt.contains("file-tool workspace restrictions do not constrain shell or code_run")
         );
         assert!(prompt.contains("without OS-level containment"));
+    }
+
+    #[test]
+    fn headless_auto_max_tokens_defaults_to_8192_not_1024() {
+        assert_eq!(effective_headless_max_tokens(0), 8192);
+        assert_eq!(effective_headless_max_tokens(512), 1024);
+        assert_eq!(effective_headless_max_tokens(16384), 16384);
+    }
+
+    #[test]
+    fn headless_history_filters_out_empty_tool_only_rows() {
+        let msgs = history_messages_from_pairs(vec![
+            ("user".into(), "do work".into()),
+            ("assistant".into(), "".into()),
+            ("user".into(), "   \n ".into()),
+            ("system".into(), "ignored".into()),
+            ("assistant".into(), "done".into()),
+        ]);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content.as_text(), "do work");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].content.as_text(), "done");
+    }
+
+    #[test]
+    fn headless_empty_reply_detects_silent_stop_after_tool_result() {
+        let tool_result_only = vec![
+            LlmMessage {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "code_run".into(),
+                    input: serde_json::json!({}),
+                }]),
+            },
+            LlmMessage {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }]),
+            },
+        ];
+        assert!(is_empty_headless_reply(false, &tool_result_only, "pre-tool text"));
+        assert!(!is_empty_headless_reply(true, &tool_result_only, "pre-tool text"));
+
+        let answered = vec![LlmMessage {
+            role: "assistant".into(),
+            content: MessageContent::text("Completed."),
+        }];
+        assert!(!is_empty_headless_reply(false, &answered, ""));
     }
 }

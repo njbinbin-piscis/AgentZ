@@ -1175,6 +1175,9 @@ const zh = {
     noticeReadLoopPaused: "检测到反复读取没有变化的文件，本轮已暂停。请告诉助手下一步要做什么。",
     noticeLoopHalted: "助手在提醒和拒绝之后仍重复同一个工具调用，本轮已结束。卡在哪一步见助手的最后一条回复。",
     noticeModelFallback: "主模型「{{from}}」当前不可用，已切换到备选模型「{{to}}」继续处理。",
+    noticeEmptyReplyRetry: "模型返回了空响应，正在自动重试（{{attempt}}/{{max}}）…",
+    noticeEmptyReplyExhausted:
+      "模型连续多次返回空响应（无文本也无工具调用），本轮已终止；请检查上游代理/模型状态后重试。",
     planClearFailed: "无法清除待办：{{error}}",
     chipTerminal: "终端",
     chipTerminalLines: "终端 · {{count}} 行",

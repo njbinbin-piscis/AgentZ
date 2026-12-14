@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { chatCancel, getMessages, onChatEvent, type AgentEvent, type MessageDto } from "../../services/tauri/chat";
+import { agentNoticeText, toastDurationMs } from "../../services/tauri/agentNotice";
 import { upsertToolStep, truncateToolResultForUi } from "../../components/ToolTrace";
 import { SessionTranscript, type LiveTurn } from "./RoomView";
 import { BotzComposer } from "./BotzComposer";
@@ -36,8 +37,17 @@ export default function BotHome({
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const homeDirRef = useRef<string | null>(null);
   const taskKeyRef = useRef<string | null>(null);
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), toastDurationMs(notice));
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const reload = useCallback(async () => {
     const p = await botzGetBot(agent.id);
@@ -67,11 +77,23 @@ export default function BotHome({
     let unlisten: (() => void) | undefined;
     let disposed = false;
     onChatEvent((env) => {
-      if (!sessionId || env.sessionId !== sessionId || env.channel !== "agent_event") return;
+      if (!sessionId || env.sessionId !== sessionId) return;
+      if (env.channel === "agent_final") {
+        const fin = env.payload as { ok: boolean; error?: string; empty_reply?: boolean };
+        if (!fin.ok && fin.error) setError(fin.error);
+        else if (fin.ok && fin.empty_reply) setNotice(tRef.current("chat.emptyReply"));
+        return;
+      }
+      if (env.channel !== "agent_event") return;
       const evt = env.payload as AgentEvent;
       if (evt.type === "done") {
         setLive({ text: "", tools: [] });
         void reload();
+      } else if (evt.type === "notice") {
+        const text = agentNoticeText(tRef.current, evt);
+        if (text) setNotice(text);
+      } else if (evt.type === "error") {
+        if (evt.message) setError(evt.message);
       } else if (evt.type === "text_delta") {
         setLive((cur) => ({ ...cur, text: cur.text + evt.delta }));
       } else if (evt.type === "tool_start") {
@@ -281,6 +303,11 @@ export default function BotHome({
             ))}
           </section>
         </aside>
+      )}
+      {notice && (
+        <div className="botz-notice" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
       )}
     </div>
   );

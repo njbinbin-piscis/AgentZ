@@ -158,11 +158,12 @@ pub fn classify_error(msg: &str) -> ErrorClass {
     }
 
     // The stream was cut while a tool call was still being streamed (see
-    // `openai::undrained_tool_bufs_message`). Nothing was executed, and it is a
+    // `openai::undrained_tool_bufs_message`), or closed before delivering any
+    // output or end-of-stream sentinel. Nothing was executed, and it is a
     // dropped connection rather than a malformed reply, so it is retried like
     // any other mid-stream disconnect. Must precede the generic protocol_error
     // match below, which the same message also satisfies.
-    if lower.contains("undrained tool call") {
+    if lower.contains("undrained tool call") || lower.contains("stream ended with no text") {
         return ErrorClass::UpstreamTransient;
     }
 
@@ -432,5 +433,8 @@ mod tests {
         let class = classify_error(msg);
         assert_eq!(class, ErrorClass::UpstreamTransient);
         assert!(class.is_retryable());
+        let empty_stream = "protocol_error: stream ended with no text, no tool calls, and no message_stop sentinel";
+        assert_eq!(classify_error(empty_stream), ErrorClass::UpstreamTransient);
+        assert!(classify_error(empty_stream).is_retryable());
         assert_eq!(classify_error("protocol_error: missing 'choices'"), ErrorClass::ProtocolError);
     }}

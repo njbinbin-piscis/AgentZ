@@ -840,7 +840,7 @@ pub async fn run_agentz_turn(
         pool_session_id: workz_pool_id.clone().filter(|s| !s.trim().is_empty()),
         tool_use_id: None,
         cancel: cancel.clone(),
-        loop_halt: Some(loop_halt),
+        loop_halt: Some(loop_halt.clone()),
     };
 
     let cancellation_completion =
@@ -950,6 +950,7 @@ pub async fn run_agentz_turn(
         new_messages,
         error_msg,
         turn_timeout_secs,
+        loop_halt.load(std::sync::atomic::Ordering::SeqCst),
         collector_out,
     )
     .await

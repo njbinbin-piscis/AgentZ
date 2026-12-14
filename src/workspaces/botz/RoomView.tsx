@@ -11,6 +11,7 @@ import {
   type AgentEvent,
   type MessageDto,
 } from "../../services/tauri/chat";
+import { agentNoticeText, toastDurationMs } from "../../services/tauri/agentNotice";
 import {
   onPoolEvent,
   poolMembers,
@@ -378,15 +379,22 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
 
   const todoPrefixes = useMemo(() => new Set(todos.map((td) => td.id.slice(0, 8))), [todos]);
   const koiIds = useMemo(() => members.map((m) => m.koi_id), [members]);
-  const scopeRef = useRef({ todoPrefixes, koiIds });
-  scopeRef.current = { todoPrefixes, koiIds };
+  const memberNames = useMemo(() => new Map(members.map((m) => [m.koi_id, m.name])), [members]);
+  const scopeRef = useRef({ todoPrefixes, koiIds, memberNames, t });
+  scopeRef.current = { todoPrefixes, koiIds, memberNames, t };
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), toastDurationMs(notice));
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   // Live activity + transcript tail from the shared chat event channel.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     onChatEvent((env) => {
-      if (env.channel !== "agent_event" || !env.sessionId) return;
+      if ((env.channel !== "agent_event" && env.channel !== "agent_final") || !env.sessionId) return;
       const sid = env.sessionId;
       let who: string | null = null;
       if (sid === roomRef.current.coordinator_session_id) {
@@ -397,11 +405,33 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
         if (koi && scopeRef.current.todoPrefixes.has(sid.slice(-8))) who = koi;
       }
       if (!who) return;
+      const label = who === COORDINATOR ? null : scopeRef.current.memberNames.get(who) ?? who;
+      const withLabel = (msg: string) => (label ? `${label}: ${msg}` : msg);
+
+      if (env.channel === "agent_final") {
+        const fin = env.payload as { ok: boolean; error?: string; empty_reply?: boolean };
+        if (!fin.ok && fin.error) {
+          setError(withLabel(fin.error));
+        } else if (fin.ok && fin.empty_reply) {
+          setNotice(withLabel(scopeRef.current.t("chat.emptyReply")));
+        }
+        return;
+      }
+
       const evt = env.payload as AgentEvent;
       setActivity((prev) => {
         const next = activityFromEvent(evt, prev[who!] ?? "idle");
         return next && next !== prev[who!] ? { ...prev, [who!]: next } : prev;
       });
+      if (evt.type === "notice") {
+        const text = agentNoticeText(scopeRef.current.t, evt);
+        if (text) setNotice(withLabel(text));
+        return;
+      }
+      if (evt.type === "error") {
+        if (evt.message) setError(withLabel(evt.message));
+        return;
+      }
       if (evt.type !== "text_delta" && evt.type !== "tool_start" && evt.type !== "tool_end") return;
       setLive((prev) => {
         const cur = prev[sid] ?? { text: "", tools: [] };
@@ -990,12 +1020,15 @@ export default function RoomView({ room, agents, active, onRoomChange, onRoomSyn
           onDone={(message) => {
             setReviewing(null);
             setNotice(message);
-            window.setTimeout(() => setNotice(null), 5000);
             void refresh();
           }}
         />
       )}
-      {notice && <div className="botz-notice">{notice}</div>}
+      {notice && (
+        <div className="botz-notice" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
+      )}
     </div>
   );
 }

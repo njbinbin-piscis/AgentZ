@@ -1038,15 +1038,18 @@
   position: absolute;
   right: 16px;
   bottom: 16px;
+  max-width: min(460px, calc(100% - 32px));
   padding: 8px 12px;
   border-radius: 8px;
   background: #2d6cdf;
   color: #fff;
   font-size: 12px;
+  cursor: pointer;
   z-index: 5;
 }
 
-.botz-room {
+.botz-room,
+.botz-home {
   position: relative;
 }
 

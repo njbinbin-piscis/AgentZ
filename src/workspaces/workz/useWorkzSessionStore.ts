@@ -759,8 +759,11 @@ export function useWorkzSessionStore({
       if (env.channel === "agent_final") {
         const fin = env.payload as { ok: boolean; error?: string; timed_out?: boolean; empty_reply?: boolean };
         const fg = foregroundSessionRef.current;
-        const isFg = liveRef.current && !!fg && env.sessionId === fg;
-        if (isFg && fin.ok && fin.empty_reply) setToast(t("chat.emptyReply"));
+        const isViewed = !!fg && env.sessionId === fg;
+        const isFg = liveRef.current && isViewed;
+        // Match CodeZ: show empty-reply notice whenever the user is viewing this
+        // session, even if `chatTurn` already settled and cleared `liveRef.current`.
+        if (isViewed && fin.ok && fin.empty_reply) setToast(t("chat.emptyReply"));
         if (isFg && fin.ok) autoResumeRef.current = 0;
         // A wall-clock turn timeout is not a failure: the run loop restarts the
         // turn itself once this one has fully wound down.

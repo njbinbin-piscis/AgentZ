@@ -1206,6 +1206,10 @@ const en = {
     noticeLoopHalted:
       "The assistant kept repeating the same tool call after a warning and a refusal, so this turn ended. Its last reply says where it got stuck.",
     noticeModelFallback: "Model \"{{from}}\" is unavailable; continuing with the fallback model \"{{to}}\".",
+    noticeEmptyReplyRetry:
+      "The model returned an empty response; retrying automatically ({{attempt}}/{{max}})…",
+    noticeEmptyReplyExhausted:
+      "The model returned empty responses repeatedly with no answer or tool call. Check your provider/proxy and try again.",
     planClearFailed: "Could not clear the todos: {{error}}",
     chipTerminal: "Terminal",
     chipTerminalLines: "Terminal · {{count}} lines",

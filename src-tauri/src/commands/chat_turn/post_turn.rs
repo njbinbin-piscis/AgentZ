@@ -656,6 +656,7 @@ pub(super) async fn finalize_turn_and_spawn_background(
     new_messages: Vec<LlmMessage>,
     error_msg: Option<String>,
     turn_timeout_secs: Option<u64>,
+    halted_by_host: bool,
     collector_out: EventCollectorOutput,
 ) -> Result<HeadlessCliResponse> {
     let EventCollectorOutput {
@@ -793,20 +794,18 @@ pub(super) async fn finalize_turn_and_spawn_background(
             }),
         );
     } else {
-        // The model ended the turn with no answer at all (only reasoning, or
-        // nothing). Tell the UI so it can say so instead of showing silence.
-        let last_reply = if !streamed_text.is_empty() {
-            streamed_text.clone()
-        } else {
-            new_messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "assistant")
-                .map(|m| m.content.as_text())
-                .unwrap_or_default()
+        // The model ended the turn with no final answer at all (either nothing
+        // on the first iteration, only reasoning, or stopping silently right
+        // after a tool_result without producing a follow-up answer). Tell the
+        // UI so it can notify the user instead of showing silence.
+        let final_assistant_visible = match new_messages.last() {
+            Some(m) if m.role == "assistant" => {
+                !piscis_kernel::agent::loop_::visible_model_text(&m.content.as_text()).is_empty()
+            }
+            Some(_) => false,
+            None => !piscis_kernel::agent::loop_::visible_model_text(&streamed_text).is_empty(),
         };
-        let empty_reply = !cancellation_requested
-            && piscis_kernel::agent::loop_::visible_model_text(&last_reply).is_empty();
+        let empty_reply = !cancellation_requested && !halted_by_host && !final_assistant_visible;
         event_sink.emit_session(
             &session_id,
             "agent_final",

@@ -161,6 +161,16 @@ pub(super) fn auto_route_model(settings: &Settings, chat_mode: &str) -> Option<S
         .map(|p| p.id.clone())
 }
 
+fn effective_max_tokens(provider_max: u32, settings_max: u32) -> u32 {
+    if provider_max > 0 {
+        provider_max.max(1024)
+    } else if settings_max > 0 {
+        settings_max.max(1024)
+    } else {
+        8192
+    }
+}
+
 pub(super) fn resolve_llm_runtime(
     settings: &Settings,
     model_id: Option<&str>,
@@ -185,11 +195,7 @@ pub(super) fn resolve_llm_runtime(
             model: provider.model.clone(),
             api_key,
             base_url: provider.base_url.clone(),
-            max_tokens: if provider.max_tokens > 0 {
-                provider.max_tokens
-            } else {
-                settings.max_tokens.max(1024)
-            },
+            max_tokens: effective_max_tokens(provider.max_tokens, settings.max_tokens),
             context_window: if provider.context_window > 0 {
                 provider.context_window
             } else {
@@ -226,11 +232,7 @@ pub(super) fn resolve_llm_runtime(
                 model: first.model.clone(),
                 api_key,
                 base_url: first.base_url.clone(),
-                max_tokens: if first.max_tokens > 0 {
-                    first.max_tokens
-                } else {
-                    settings.max_tokens.max(1024)
-                },
+                max_tokens: effective_max_tokens(first.max_tokens, settings.max_tokens),
                 context_window: if first.context_window > 0 {
                     first.context_window
                 } else {
@@ -259,7 +261,7 @@ pub(super) fn resolve_llm_runtime(
         model: settings.model.clone(),
         api_key,
         base_url: settings.custom_base_url.clone(),
-        max_tokens: settings.max_tokens.max(1024),
+        max_tokens: effective_max_tokens(0, settings.max_tokens),
         context_window: settings.context_window,
         options: llm::ClientOptions {
             temperature: settings.temperature,
