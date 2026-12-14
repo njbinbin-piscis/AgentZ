@@ -965,7 +965,7 @@ fn parse_models_response(payload: &serde_json::Value) -> Vec<DiscoveredModelDto>
         }
     }
 
-    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out.sort_by_key(|item| item.id.to_ascii_lowercase());
     out
 }
 

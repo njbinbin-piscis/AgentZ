@@ -50,19 +50,14 @@ pub struct PluginEngines {
     pub agentz_plugin_api: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkerRuntimeKind {
+    #[default]
     None,
     Wasm,
     NativeSidecar,
     RemoteBackend,
-}
-
-impl Default for WorkerRuntimeKind {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
