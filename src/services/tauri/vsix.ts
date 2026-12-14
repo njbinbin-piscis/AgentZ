@@ -63,6 +63,22 @@ export function vsixSetEnabled(id: string, enabled: boolean): Promise<void> {
   return invoke<void>("vsix_set_enabled", { id, enabled });
 }
 
+let cachedTargetPlatform: Promise<string | undefined> | null = null;
+
+/**
+ * Return the host's VS Code / Open VSX `targetPlatform` slug
+ * (e.g. `linux-x64`, `linux-arm64`, `darwin-arm64`, `win32-x64`).
+ * Resolves to `undefined` outside a Tauri runtime (e.g. unit tests).
+ */
+export function vsixTargetPlatform(): Promise<string | undefined> {
+  if (!cachedTargetPlatform) {
+    cachedTargetPlatform = invoke<string>("vsix_target_platform")
+      .then((v) => (typeof v === "string" && v.trim() ? v.trim() : undefined))
+      .catch(() => undefined);
+  }
+  return cachedTargetPlatform;
+}
+
 // ── Open VSX marketplace (https://open-vsx.org) ──────────────────────────────
 
 export interface OpenVsxResult {
@@ -85,8 +101,13 @@ export async function openVsxSearch(query: string, size = 15): Promise<OpenVsxRe
 }
 
 /** Resolve the `.vsix` download URL for an Open VSX extension version. */
-export async function openVsxDownloadUrl(namespace: string, name: string, version?: string): Promise<string> {
-  const dl = (await openVsxMeta(namespace, name, version)).download;
+export async function openVsxDownloadUrl(
+  namespace: string,
+  name: string,
+  version?: string,
+  targetPlatform?: string,
+): Promise<string> {
+  const dl = (await openVsxMeta(namespace, name, version, targetPlatform)).download;
   if (!dl) throw new Error("no download URL in Open VSX metadata");
   return dl;
 }
@@ -95,29 +116,126 @@ export interface OpenVsxMeta {
   download?: string;
   /** `engines.vscode` range declared by the extension (e.g. "^1.75.0"). */
   enginesVscode?: string;
+  /** Resolved VS Code / Open VSX target platform (e.g. "linux-x64", "universal"). */
+  targetPlatform?: string;
 }
 
-/** Fetch an Open VSX extension's full metadata (download URL + engines). */
-export async function openVsxMeta(namespace: string, name: string, version?: string): Promise<OpenVsxMeta> {
-  const base = `https://open-vsx.org/api/${namespace}/${name}${version ? `/${version}` : ""}`;
+interface OpenVsxRawMeta {
+  targetPlatform?: string;
+  files?: { download?: string };
+  downloads?: Record<string, string>;
+  engines?: Record<string, string>;
+}
+
+/**
+ * Pick the best `.vsix` download URL from an Open VSX metadata payload for `targetPlatform`,
+ * preferring the exact platform package over `universal` / default `files.download`.
+ */
+export function selectOpenVsxDownload(
+  data: OpenVsxRawMeta,
+  targetPlatform?: string,
+): { download?: string; matchedTarget: boolean; targetPlatform?: string } {
+  const target = targetPlatform && targetPlatform !== "universal" ? targetPlatform : undefined;
+  if (target) {
+    const exact = data.downloads?.[target];
+    if (exact) {
+      return { download: exact, matchedTarget: true, targetPlatform: target };
+    }
+    if (data.targetPlatform === target && data.files?.download) {
+      return { download: data.files.download, matchedTarget: true, targetPlatform: target };
+    }
+  }
+  const fallback = data.downloads?.universal ?? data.files?.download;
+  return {
+    download: fallback,
+    matchedTarget: !target,
+    targetPlatform: data.downloads?.universal ? "universal" : data.targetPlatform,
+  };
+}
+
+/** Fetch an Open VSX extension's full metadata (platform-aware download URL + engines). */
+export async function openVsxMeta(
+  namespace: string,
+  name: string,
+  version?: string,
+  targetPlatform?: string,
+): Promise<OpenVsxMeta> {
+  const target = targetPlatform ?? (await vsixTargetPlatform());
+  const versionPath = version ? `/${version}` : "";
+  const base = `https://open-vsx.org/api/${namespace}/${name}${versionPath}`;
   const res = await fetch(base);
-  if (!res.ok) throw new Error(`Open VSX metadata failed: ${res.status}`);
-  const data = (await res.json()) as { files?: { download?: string }; engines?: Record<string, string> };
-  return { download: data.files?.download, enginesVscode: data.engines?.vscode };
+  if (res.ok) {
+    const data = (await res.json()) as OpenVsxRawMeta;
+    const picked = selectOpenVsxDownload(data, target);
+    if (!picked.matchedTarget && target && !data.downloads) {
+      // Some endpoints omit `downloads`; probe the explicit targetPlatform URL.
+      const targetUrl = `https://open-vsx.org/api/${namespace}/${name}/${encodeURIComponent(target)}${versionPath}`;
+      const targetRes = await fetch(targetUrl).catch(() => null);
+      if (targetRes?.ok) {
+        const targetData = (await targetRes.json()) as OpenVsxRawMeta;
+        const targetPicked = selectOpenVsxDownload(targetData, target);
+        if (targetPicked.download) {
+          return {
+            download: targetPicked.download,
+            enginesVscode: targetData.engines?.vscode ?? data.engines?.vscode,
+            targetPlatform: targetPicked.targetPlatform,
+          };
+        }
+      }
+    }
+    return {
+      download: picked.download,
+      enginesVscode: data.engines?.vscode,
+      targetPlatform: picked.targetPlatform,
+    };
+  }
+  if (target && target !== "universal") {
+    const targetUrl = `https://open-vsx.org/api/${namespace}/${name}/${encodeURIComponent(target)}${versionPath}`;
+    const targetRes = await fetch(targetUrl);
+    if (targetRes.ok) {
+      const targetData = (await targetRes.json()) as OpenVsxRawMeta;
+      const picked = selectOpenVsxDownload(targetData, target);
+      return {
+        download: picked.download,
+        enginesVscode: targetData.engines?.vscode,
+        targetPlatform: picked.targetPlatform,
+      };
+    }
+  }
+  throw new Error(`Open VSX metadata failed: ${res.status}`);
 }
 
 /** List published versions newest-first (Open VSX `/versions`). */
-export async function openVsxVersions(namespace: string, name: string): Promise<string[]> {
+export async function openVsxVersions(
+  namespace: string,
+  name: string,
+  targetPlatform?: string,
+): Promise<string[]> {
   const res = await fetch(`https://open-vsx.org/api/${namespace}/${name}/versions`);
+  if (res.ok) {
+    const data = (await res.json()) as { versions?: Record<string, string> };
+    const list = Object.keys(data.versions ?? {});
+    if (list.length > 0) return list;
+  }
+  const target = targetPlatform ?? (await vsixTargetPlatform());
+  if (target && target !== "universal") {
+    const targetRes = await fetch(
+      `https://open-vsx.org/api/${namespace}/${name}/${encodeURIComponent(target)}/versions`,
+    );
+    if (targetRes.ok) {
+      const data = (await targetRes.json()) as { versions?: Record<string, string> };
+      return Object.keys(data.versions ?? {});
+    }
+  }
   if (!res.ok) throw new Error(`Open VSX versions failed: ${res.status}`);
-  const data = (await res.json()) as { versions?: Record<string, string> };
-  return Object.keys(data.versions ?? {});
+  return [];
 }
 
 export interface OpenVsxPick {
   version: string;
   download?: string;
   enginesVscode?: string;
+  targetPlatform?: string;
   /** True when engines.vscode is satisfied by `hostVersion`. */
   compatible: boolean;
   /** True when we fell back from the marketplace's advertised latest. */
@@ -125,7 +243,8 @@ export interface OpenVsxPick {
 }
 
 /**
- * Prefer the newest Open VSX version whose engines.vscode satisfies the host.
+ * Prefer the newest Open VSX version whose engines.vscode satisfies the host,
+ * resolving the current host's platform-specific `.vsix` when published.
  * If none do, return the latest anyway (soft-compat install).
  */
 export async function openVsxPickCompatible(
@@ -135,25 +254,33 @@ export async function openVsxPickCompatible(
   preferredVersion?: string,
   satisfiesFn: (version: string, range: string) => boolean = () => true,
   maxProbe = 12,
+  targetPlatform?: string,
 ): Promise<OpenVsxPick> {
+  const target = targetPlatform ?? (await vsixTargetPlatform());
   const versions = preferredVersion
-    ? [preferredVersion, ...(await openVsxVersions(namespace, name).catch(() => [] as string[])).filter((v) => v !== preferredVersion)]
-    : await openVsxVersions(namespace, name);
+    ? [
+        preferredVersion,
+        ...(await openVsxVersions(namespace, name, target).catch(() => [] as string[])).filter(
+          (v) => v !== preferredVersion,
+        ),
+      ]
+    : await openVsxVersions(namespace, name, target);
   if (versions.length === 0) {
-    const meta = await openVsxMeta(namespace, name, preferredVersion);
+    const meta = await openVsxMeta(namespace, name, preferredVersion, target);
     const range = meta.enginesVscode;
     const ok = !range || range === "*" || satisfiesFn(hostVersion, range);
     return {
       version: preferredVersion ?? "latest",
       download: meta.download,
       enginesVscode: range,
+      targetPlatform: meta.targetPlatform,
       compatible: ok,
       fellBack: false,
     };
   }
   let latestMeta: OpenVsxMeta | undefined;
   for (const version of versions.slice(0, maxProbe)) {
-    const meta = await openVsxMeta(namespace, name, version);
+    const meta = await openVsxMeta(namespace, name, version, target);
     if (!latestMeta) latestMeta = meta;
     const range = meta.enginesVscode;
     if (!range || range === "*" || satisfiesFn(hostVersion, range)) {
@@ -161,17 +288,19 @@ export async function openVsxPickCompatible(
         version,
         download: meta.download,
         enginesVscode: range,
+        targetPlatform: meta.targetPlatform,
         compatible: true,
         fellBack: preferredVersion ? version !== preferredVersion : version !== versions[0],
       };
     }
   }
   const fallbackVersion = versions[0];
-  const meta = latestMeta ?? (await openVsxMeta(namespace, name, fallbackVersion));
+  const meta = latestMeta ?? (await openVsxMeta(namespace, name, fallbackVersion, target));
   return {
     version: fallbackVersion,
     download: meta.download,
     enginesVscode: meta.enginesVscode,
+    targetPlatform: meta.targetPlatform,
     compatible: false,
     fellBack: false,
   };

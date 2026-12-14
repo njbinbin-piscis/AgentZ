@@ -189,6 +189,82 @@ pub fn vsix_extensions_dir(app: AppHandle) -> Result<String, String> {
     Ok(extensions_root(&app)?.display().to_string())
 }
 
+/// Map `(os, arch, is_alpine)` to the VS Code / Open VSX `targetPlatform` slug.
+pub(crate) fn detect_vsix_target_platform(os: &str, arch: &str, is_alpine: bool) -> &'static str {
+    match (os, arch, is_alpine) {
+        ("linux", "x86_64", true) => "alpine-x64",
+        ("linux", "aarch64", true) => "alpine-arm64",
+        ("linux", "x86_64", false) => "linux-x64",
+        ("linux", "aarch64", false) => "linux-arm64",
+        ("linux", "arm", false) => "linux-armhf",
+        ("macos", "x86_64", _) => "darwin-x64",
+        ("macos", "aarch64", _) => "darwin-arm64",
+        ("windows", "x86_64", _) => "win32-x64",
+        ("windows", "aarch64", _) => "win32-arm64",
+        _ => "universal",
+    }
+}
+
+fn is_alpine_linux() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        cfg!(target_env = "musl") || Path::new("/etc/alpine-release").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Return the VS Code / Open VSX `targetPlatform` for the current host
+/// (e.g. `linux-x64`, `linux-arm64`, `darwin-arm64`, `win32-x64`).
+#[tauri::command]
+pub fn vsix_target_platform() -> String {
+    detect_vsix_target_platform(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_alpine_linux(),
+    )
+    .to_string()
+}
+
+#[cfg(any(unix, test))]
+fn looks_like_unix_executable(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"#!") {
+        return true;
+    }
+    if bytes.len() >= 4 {
+        let magic = &bytes[..4];
+        if matches!(
+            magic,
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the Unix permission mode to apply after extracting a `.vsix` entry.
+/// Preserves zip execute bits and ensures native ELF/Mach-O/shebang binaries
+/// remain executable even if the archive was built without Unix mode metadata.
+#[cfg(any(unix, test))]
+pub(crate) fn desired_unix_mode(unix_mode: Option<u32>, bytes: &[u8]) -> Option<u32> {
+    let raw = unix_mode.map(|m| m & 0o777).filter(|m| *m != 0);
+    let is_exec = looks_like_unix_executable(bytes);
+    match raw {
+        Some(m) if is_exec && (m & 0o111) == 0 => Some(m | 0o755),
+        Some(m) => Some(m | 0o600),
+        None if is_exec => Some(0o755),
+        None => None,
+    }
+}
+
 fn read_package_json(dir: &Path) -> Option<Value> {
     let pkg = dir.join("package.json");
     let raw = std::fs::read_to_string(pkg).ok()?;
@@ -325,13 +401,28 @@ fn install_from_archive<R: Read + std::io::Seek>(
         .unwrap_or("0.0.0");
 
     let root = extensions_root(app)?;
+    let ext_id = format!("{publisher}.{name}");
+    // Remove any previously installed version of the same extension (e.g. replacing
+    // a broken universal package with a platform-specific package).
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for existing in entries.flatten() {
+            let p = existing.path();
+            if p.is_dir() {
+                if let Some(parsed) = parse_installed(&p) {
+                    if parsed.id == ext_id {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
     let folder = root.join(format!("{publisher}.{name}-{version}"));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).map_err(|e| format!("clean existing install: {e}"))?;
     }
     std::fs::create_dir_all(&folder).map_err(|e| format!("create install dir: {e}"))?;
 
-    // Extract every entry, preserving the archive's directory layout.
+    // Extract every entry, preserving the archive's directory layout and Unix modes.
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -354,7 +445,13 @@ fn install_from_archive<R: Read + std::io::Seek>(
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("read {entry_name}: {e}"))?;
-        std::fs::write(&out_path, buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        std::fs::write(&out_path, &buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = desired_unix_mode(entry.unix_mode(), &buf) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod {}: {e}", out_path.display()))?;
+        }
     }
 
     parse_installed(&folder).ok_or_else(|| "failed to parse installed extension".to_string())
@@ -513,4 +610,33 @@ pub fn ext_secret_delete(
         save_ext_secrets_map(&path, &map)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vsix_platform_tests {
+    use super::{desired_unix_mode, detect_vsix_target_platform};
+
+    #[test]
+    fn detect_vsix_target_platform_maps_desktop_targets() {
+        assert_eq!(detect_vsix_target_platform("linux", "x86_64", false), "linux-x64");
+        assert_eq!(detect_vsix_target_platform("linux", "aarch64", false), "linux-arm64");
+        assert_eq!(detect_vsix_target_platform("linux", "x86_64", true), "alpine-x64");
+        assert_eq!(detect_vsix_target_platform("linux", "aarch64", true), "alpine-arm64");
+        assert_eq!(detect_vsix_target_platform("macos", "aarch64", false), "darwin-arm64");
+        assert_eq!(detect_vsix_target_platform("macos", "x86_64", false), "darwin-x64");
+        assert_eq!(detect_vsix_target_platform("windows", "x86_64", false), "win32-x64");
+        assert_eq!(detect_vsix_target_platform("windows", "aarch64", false), "win32-arm64");
+        assert_eq!(detect_vsix_target_platform("freebsd", "x86_64", false), "universal");
+    }
+
+    #[test]
+    fn desired_unix_mode_preserves_exec_bits_and_marks_native_binaries() {
+        assert_eq!(desired_unix_mode(Some(0o100755), b"text"), Some(0o755));
+        assert_eq!(desired_unix_mode(Some(0o100644), b"text"), Some(0o644));
+        assert_eq!(desired_unix_mode(Some(0o100644), b"\x7fELF\x02\x01"), Some(0o755));
+        assert_eq!(desired_unix_mode(None, b"\x7fELF\x02\x01"), Some(0o755));
+        assert_eq!(desired_unix_mode(None, b"#!/bin/sh\necho hi\n"), Some(0o755));
+        assert_eq!(desired_unix_mode(None, &[0xCF, 0xFA, 0xED, 0xFE, 0x00]), Some(0o755));
+        assert_eq!(desired_unix_mode(None, b"{\"name\":\"ext\"}"), None);
+    }
 }

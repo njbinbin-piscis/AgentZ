@@ -325,6 +325,7 @@ pub fn run() {
             commands::vsix::vsix_uninstall,
             commands::vsix::vsix_set_enabled,
             commands::vsix::vsix_extensions_dir,
+            commands::vsix::vsix_target_platform,
             commands::vsix::ext_secret_get,
             commands::vsix::ext_secret_set,
             commands::vsix::ext_secret_delete,
