@@ -98,7 +98,7 @@ pub(super) fn restore_settings(settings: &mut Settings, snap: SettingsSnapshot) 
 
 fn set_provider_api_key(settings: &mut Settings, provider: &str, key: &str) {
     match provider {
-        "anthropic" => settings.anthropic_api_key = key.to_string(),
+        "anthropic" | "anthropic_custom" => settings.anthropic_api_key = key.to_string(),
         "openai" | "custom" => settings.openai_api_key = key.to_string(),
         "deepseek" => settings.deepseek_api_key = key.to_string(),
         "qwen" | "tongyi" => settings.qwen_api_key = key.to_string(),

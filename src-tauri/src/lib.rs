@@ -383,6 +383,7 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::save_settings,
             commands::settings::save_settings_with_secrets,
+            commands::settings::llm_fetch_models,
             commands::settings::is_configured,
             commands::settings::settings_secret_exists,
             commands::settings::settings_secret_replace,

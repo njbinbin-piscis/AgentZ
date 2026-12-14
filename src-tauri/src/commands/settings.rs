@@ -454,7 +454,7 @@ pub(crate) fn active_llm_route(app: &AppHandle) -> Result<ActiveLlmRoute, String
     let configured = settings.custom_base_url.trim().trim_end_matches('/').to_string();
     let base_url = if !configured.is_empty() {
         configured
-    } else if provider == "anthropic" {
+    } else if provider == "anthropic" || provider == "anthropic_custom" {
         "https://api.anthropic.com".to_string()
     } else {
         piscis_kernel::llm::default_base_url(&provider)
@@ -803,6 +803,272 @@ fn apply_settings_transaction(
     Ok(())
 }
 
+fn normalize_base_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn builtin_key_for_provider<'a>(settings: &'a Settings, provider: &str) -> &'a str {
+    match provider {
+        "anthropic" | "anthropic_custom" => &settings.anthropic_api_key,
+        "openai" | "custom" | "ollama" => &settings.openai_api_key,
+        "deepseek" => &settings.deepseek_api_key,
+        "qwen" | "tongyi" => &settings.qwen_api_key,
+        "minimax" => &settings.minimax_api_key,
+        "zhipu" => &settings.zhipu_api_key,
+        "kimi" | "moonshot" => &settings.kimi_api_key,
+        "opencode" => &settings.opencode_api_key,
+        _ => &settings.openai_api_key,
+    }
+}
+
+fn set_builtin_key_for_provider(settings: &mut Settings, provider: &str, value: String) {
+    match provider {
+        "anthropic" | "anthropic_custom" => settings.anthropic_api_key = value,
+        "openai" | "custom" | "ollama" => settings.openai_api_key = value,
+        "deepseek" => settings.deepseek_api_key = value,
+        "qwen" | "tongyi" => settings.qwen_api_key = value,
+        "minimax" => settings.minimax_api_key = value,
+        "zhipu" => settings.zhipu_api_key = value,
+        "kimi" | "moonshot" => settings.kimi_api_key = value,
+        "opencode" => settings.opencode_api_key = value,
+        _ => settings.openai_api_key = value,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FetchModelsRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub secret_references: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredModelDto {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+}
+
+fn is_anthropic_protocol(provider: &str) -> bool {
+    matches!(provider, "anthropic" | "anthropic_custom")
+}
+
+/// Build candidate `/models` URLs for a provider and optional custom base URL.
+fn build_models_urls(provider: &str, base_url: &str) -> Result<Vec<String>, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if is_anthropic_protocol(provider) {
+        let root = if trimmed.is_empty() {
+            "https://api.anthropic.com"
+        } else {
+            trimmed
+        };
+        let stripped = root
+            .strip_suffix("/messages")
+            .unwrap_or(root)
+            .trim_end_matches('/');
+        if stripped.ends_with("/models") {
+            return Ok(vec![stripped.to_string()]);
+        }
+        if stripped.ends_with("/v1") {
+            return Ok(vec![format!("{stripped}/models")]);
+        }
+        return Ok(vec![
+            format!("{stripped}/v1/models"),
+            format!("{stripped}/models"),
+        ]);
+    }
+
+    let root = if !trimmed.is_empty() {
+        trimmed
+    } else if let Some(default) = piscis_kernel::llm::default_base_url(provider) {
+        default.trim_end_matches('/')
+    } else {
+        return Err("Base URL is required for this provider".into());
+    };
+    let stripped = root
+        .strip_suffix("/chat/completions")
+        .or_else(|| root.strip_suffix("/completions"))
+        .unwrap_or(root)
+        .trim_end_matches('/');
+    if stripped.ends_with("/models") {
+        return Ok(vec![stripped.to_string()]);
+    }
+    if stripped.ends_with("/v1")
+        || stripped.ends_with("/v2")
+        || stripped.ends_with("/v3")
+        || stripped.ends_with("/v4")
+    {
+        return Ok(vec![format!("{stripped}/models")]);
+    }
+    Ok(vec![
+        format!("{stripped}/v1/models"),
+        format!("{stripped}/models"),
+    ])
+}
+
+/// Parse OpenAI (`/v1/models`), Anthropic (`/v1/models`), Ollama (`/api/tags`), or array payloads.
+fn parse_models_response(payload: &serde_json::Value) -> Vec<DiscoveredModelDto> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push_item = |id: String, display_name: Option<String>, owned_by: Option<String>| {
+        let trimmed = id.trim().to_string();
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+            return;
+        }
+        let clean_display = display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &trimmed);
+        let clean_owner = owned_by
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        out.push(DiscoveredModelDto {
+            id: trimmed,
+            display_name: clean_display,
+            owned_by: clean_owner,
+        });
+    };
+
+    let list = payload
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| payload.get("models").and_then(|v| v.as_array()))
+        .or_else(|| payload.as_array());
+
+    if let Some(items) = list {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                push_item(s.to_string(), None, None);
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                .or_else(|| item.get("model").and_then(|v| v.as_str()));
+            if let Some(id) = id {
+                let display_name = item
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let owned_by = item
+                    .get("owned_by")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                push_item(id.to_string(), display_name, owned_by);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    out
+}
+
+fn resolve_fetch_api_key(settings: &mut Settings, req: &FetchModelsRequest) -> String {
+    if !req.api_key.trim().is_empty() {
+        return req.api_key.trim().to_string();
+    }
+    for reference in &req.secret_references {
+        if let Ok(slot) = secret_slot_mut(settings, reference) {
+            if !slot.trim().is_empty() {
+                return slot.trim().to_string();
+            }
+        }
+    }
+    let target_base = normalize_base_url_key(&req.base_url);
+    if let Some(found) = settings.llm_providers.iter().find(|p| {
+        p.provider == req.provider
+            && normalize_base_url_key(&p.base_url) == target_base
+            && !p.api_key.trim().is_empty()
+    }) {
+        return found.api_key.trim().to_string();
+    }
+    builtin_key_for_provider(settings, &req.provider)
+        .trim()
+        .to_string()
+}
+
+/// Query a provider's `/models` endpoint (OpenAI-compatible or Anthropic-compatible)
+/// using either the typed API key or a previously saved secret on this machine.
+#[tauri::command]
+pub async fn llm_fetch_models(
+    app: AppHandle,
+    request: FetchModelsRequest,
+) -> Result<Vec<DiscoveredModelDto>, String> {
+    let (mut settings, _) = load_settings(&app)?;
+    let api_key = resolve_fetch_api_key(&mut settings, &request);
+    let urls = build_models_urls(&request.provider, &request.base_url)?;
+    let is_local_ollama = urls.iter().any(|u| {
+        u.starts_with("http://localhost:")
+            || u.starts_with("http://127.0.0.1:")
+            || u.starts_with("http://[::1]:")
+    });
+    if api_key.is_empty() && !is_local_ollama {
+        return Err("API key is empty. Enter an API key or save one for this provider first.".into());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+    let mut last_error = String::new();
+    for url in &urls {
+        let mut req_builder = client.get(url).header("accept", "application/json");
+        if is_anthropic_protocol(&request.provider) {
+            if !api_key.is_empty() {
+                req_builder = req_builder.header("x-api-key", &api_key);
+            }
+            req_builder = req_builder.header("anthropic-version", "2023-06-01");
+        } else {
+            if !api_key.is_empty() {
+                req_builder = req_builder.bearer_auth(&api_key);
+            }
+            if request.provider == "opencode" {
+                req_builder = req_builder
+                    .header("x-opencode-session", format!("agentz-models-{}", uuid::Uuid::new_v4()))
+                    .header("user-agent", format!("AgentZ/{}", env!("CARGO_PKG_VERSION")));
+            }
+        }
+
+        match req_builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    let json: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|e| format!("Invalid JSON from {url}: {e}"))?;
+                    let models = parse_models_response(&json);
+                    if models.is_empty() {
+                        return Err(format!("Endpoint {url} returned 0 models."));
+                    }
+                    return Ok(models);
+                }
+                let snippet: String = text.chars().take(240).collect();
+                last_error = format!("GET {url} failed ({status}): {snippet}");
+                if status.as_u16() != 404 {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_error = format!("GET {url} request failed: {e}");
+                break;
+            }
+        }
+    }
+
+    Err(if last_error.is_empty() {
+        "Could not fetch models from provider".into()
+    } else {
+        last_error
+    })
+}
+
 fn apply_settings_updates(settings: &mut Settings, updates: SaveLlmSettings) {
     settings.provider = updates.provider;
     settings.model = updates.model;
@@ -847,16 +1113,41 @@ fn apply_settings_updates(settings: &mut Settings, updates: SaveLlmSettings) {
         settings.language = updates.language;
     }
 
+    let previous_providers = settings.llm_providers.clone();
     let mut providers: Vec<LlmProviderConfig> = Vec::new();
     for item in updates.llm_providers {
         if item.id.trim().is_empty() {
             continue;
         }
-        let existing_api_key = settings
-            .llm_providers
+        let item_base_key = normalize_base_url_key(&item.base_url);
+        let existing_api_key = previous_providers
             .iter()
             .find(|p| p.id == item.id)
             .map(|p| p.api_key.clone())
+            .filter(|k| !k.trim().is_empty())
+            // Inherit key from a sibling model in the same provider + base_url group
+            // when newly added via `/models` without re-typing the shared API key.
+            .or_else(|| {
+                previous_providers
+                    .iter()
+                    .find(|p| {
+                        p.provider == item.provider
+                            && normalize_base_url_key(&p.base_url) == item_base_key
+                            && !p.api_key.trim().is_empty()
+                    })
+                    .map(|p| p.api_key.clone())
+            })
+            .or_else(|| {
+                let builtin = builtin_key_for_provider(settings, &item.provider);
+                if !builtin.trim().is_empty()
+                    && (item_base_key.is_empty()
+                        || item_base_key == normalize_base_url_key(&settings.custom_base_url))
+                {
+                    Some(builtin.to_string())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_default();
         providers.push(LlmProviderConfig {
             id: item.id,
@@ -874,6 +1165,27 @@ fn apply_settings_updates(settings: &mut Settings, updates: SaveLlmSettings) {
         });
     }
     settings.llm_providers = providers;
+    // If the user promoted a provider-card model to the global default and the
+    // built-in slot for that provider is empty, copy the matching card's saved key.
+    if builtin_key_for_provider(settings, &settings.provider)
+        .trim()
+        .is_empty()
+    {
+        let active_base = normalize_base_url_key(&settings.custom_base_url);
+        if let Some(inherited) = settings
+            .llm_providers
+            .iter()
+            .find(|p| {
+                p.provider == settings.provider
+                    && normalize_base_url_key(&p.base_url) == active_base
+                    && !p.api_key.trim().is_empty()
+            })
+            .map(|p| p.api_key.clone())
+        {
+            let active_provider = settings.provider.clone();
+            set_builtin_key_for_provider(settings, &active_provider, inherited);
+        }
+    }
     settings.model_prices = updates
         .model_prices
         .into_iter()
@@ -1294,5 +1606,89 @@ mod secret_response_tests {
         assert_eq!(migrated_0912.llm_providers[0].id, "p1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_models_urls_handles_anthropic_and_openai_variants() {
+        assert_eq!(
+            build_models_urls("anthropic", "").unwrap(),
+            vec![
+                "https://api.anthropic.com/v1/models",
+                "https://api.anthropic.com/models"
+            ]
+        );
+        assert_eq!(
+            build_models_urls("anthropic_custom", "https://relay.example.com/v1/messages").unwrap(),
+            vec!["https://relay.example.com/v1/models"]
+        );
+        assert_eq!(
+            build_models_urls("openai", "https://api.openai.com/v1").unwrap(),
+            vec!["https://api.openai.com/v1/models"]
+        );
+        assert_eq!(
+            build_models_urls("custom", "http://localhost:11434").unwrap(),
+            vec![
+                "http://localhost:11434/v1/models",
+                "http://localhost:11434/models"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_models_response_supports_anthropic_openai_and_ollama_payloads() {
+        let anthropic = serde_json::json!({
+            "data": [
+                {"id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5"},
+                {"id": "claude-opus-4-1", "display_name": "Claude Opus 4.1"},
+                {"id": "claude-sonnet-4-5", "display_name": "duplicate"}
+            ]
+        });
+        let parsed = parse_models_response(&anthropic);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "claude-opus-4-1");
+        assert_eq!(parsed[0].display_name.as_deref(), Some("Claude Opus 4.1"));
+        assert_eq!(parsed[1].id, "claude-sonnet-4-5");
+
+        let ollama = serde_json::json!({
+            "models": [{"name": "qwen2.5-coder:32b"}, {"name": "deepseek-r1:14b"}]
+        });
+        let parsed_ollama = parse_models_response(&ollama);
+        assert_eq!(parsed_ollama.len(), 2);
+        assert_eq!(parsed_ollama[0].id, "deepseek-r1:14b");
+    }
+
+    #[test]
+    fn sibling_models_under_same_provider_inherit_saved_api_key() {
+        let mut settings = Settings::default();
+        settings.llm_providers.push(LlmProviderConfig {
+            id: "relay-sonnet".into(),
+            label: "Sonnet".into(),
+            provider: "anthropic_custom".into(),
+            model: "claude-sonnet-4-5".into(),
+            api_key: "sk-ant-shared".into(),
+            base_url: "https://relay.example.com".into(),
+            ..LlmProviderConfig::default()
+        });
+        let mut updates: SaveLlmSettings = serde_json::from_value(
+            serde_json::to_value(to_dto(&settings, "fixture".into())).unwrap(),
+        )
+        .unwrap();
+        updates.llm_providers.push(LlmProviderDto {
+            id: "relay-opus".into(),
+            label: "Opus".into(),
+            provider: "anthropic_custom".into(),
+            model: "claude-opus-4-1".into(),
+            api_key: String::new(),
+            base_url: "https://relay.example.com/".into(),
+            max_tokens: 0,
+            context_window: 0,
+            temperature: None,
+            top_p: None,
+            thinking: None,
+            stream: None,
+        });
+        apply_settings_updates(&mut settings, updates);
+        assert_eq!(settings.llm_providers.len(), 2);
+        assert_eq!(settings.llm_providers[1].api_key, "sk-ant-shared");
     }
 }

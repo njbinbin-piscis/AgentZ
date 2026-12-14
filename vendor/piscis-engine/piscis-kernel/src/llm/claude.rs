@@ -395,3 +395,36 @@ impl LlmClient for ClaudeClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ClaudeClient, CLAUDE_API_URL};
+
+    #[test]
+    fn with_base_url_supports_anthropic_compatible_endpoints() {
+        assert_eq!(
+            ClaudeClient::with_timeout("k", 60)
+                .with_base_url(None)
+                .messages_url,
+            CLAUDE_API_URL
+        );
+        assert_eq!(
+            ClaudeClient::with_timeout("k", 60)
+                .with_base_url(Some("https://relay.example.com/"))
+                .messages_url,
+            "https://relay.example.com/v1/messages"
+        );
+        assert_eq!(
+            ClaudeClient::with_timeout("k", 60)
+                .with_base_url(Some("https://relay.example.com/v1"))
+                .messages_url,
+            "https://relay.example.com/v1/messages"
+        );
+        assert_eq!(
+            ClaudeClient::with_timeout("k", 60)
+                .with_base_url(Some("https://relay.example.com/custom/v1/messages"))
+                .messages_url,
+            "https://relay.example.com/custom/v1/messages"
+        );
+    }
+}

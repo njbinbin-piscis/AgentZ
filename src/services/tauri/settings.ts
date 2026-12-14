@@ -111,6 +111,23 @@ export function saveSettingsWithSecrets(
   return invoke<SettingsResponse>("save_settings_with_secrets", { updates, deletions, replacements });
 }
 
+export interface DiscoveredModel {
+  id: string;
+  display_name?: string;
+  owned_by?: string;
+}
+
+export interface FetchModelsRequest {
+  provider: string;
+  base_url?: string;
+  api_key?: string;
+  secret_references?: string[];
+}
+
+export function fetchProviderModels(request: FetchModelsRequest): Promise<DiscoveredModel[]> {
+  return invoke<DiscoveredModel[]>("llm_fetch_models", { request });
+}
+
 /** Get the provider id selected as the global "flash" (small/fast) model. */
 export function getFlashProvider(): Promise<string | null> {
   return invoke<string | null>("flash_get");

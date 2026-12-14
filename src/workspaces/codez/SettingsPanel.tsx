@@ -2,11 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
+  fetchProviderModels,
   getSettings,
   saveSettingsWithSecrets,
   getFlashProvider,
   setFlashProvider,
-  type LlmProviderConfig,
+  type DiscoveredModel,
   type LlmSettings,
   type McpServerConfig,
   type SettingsResponse,
@@ -27,6 +28,7 @@ import DropdownSelect from "../../components/DropdownSelect";
 import "./SettingsPanel.css";
 
 import ModelPricesSection, { pricedModels } from "./settings/ModelPricesSection";
+import LlmProvidersSection, { LLM_KEY_FIELDS } from "./settings/LlmProvidersSection";
 
 type SettingsTab = "general" | "models" | "agent" | "assistants" | "extensions" | "rules" | "hooks";
 
@@ -45,6 +47,7 @@ const PROVIDER_KEYS = [
   "kimi",
   "opencode",
   "custom",
+  "anthropic_custom",
 ] as const;
 
 const MODEL_PLACEHOLDERS: Record<string, string> = {
@@ -57,28 +60,32 @@ const MODEL_PLACEHOLDERS: Record<string, string> = {
   kimi: "kimi-k2.5",
   opencode: "kimi-k3",
   custom: "your-model-id",
+  anthropic_custom: "claude-sonnet-4-5",
 };
 
 const PROVIDER_BASE_URLS: Record<string, string> = {
+  anthropic: "https://api.anthropic.com",
   openai: "https://api.openai.com/v1",
   deepseek: "https://api.deepseek.com/v1",
   qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
   custom: "https://api.example.com/v1",
+  anthropic_custom: "https://api.example.com",
 };
 
-const BASE_URL_PROVIDERS = ["custom", "qwen", "deepseek", "openai"];
+const BASE_URL_PROVIDERS = ["anthropic", "anthropic_custom", "custom", "qwen", "deepseek", "openai"];
 
 function nextBaseUrl(current: string, prevProvider: string, nextProvider: string): string {
   // Providers without an address field use their built-in endpoint.
   if (!BASE_URL_PROVIDERS.includes(nextProvider)) return "";
   const prevDefault = PROVIDER_BASE_URLS[prevProvider];
   if (current.trim() && current !== prevDefault) return current;
-  if (nextProvider === "custom") return "";
+  if (nextProvider === "custom" || nextProvider === "anthropic_custom") return "";
   return PROVIDER_BASE_URLS[nextProvider] ?? "";
 }
 
 const KEY_FIELDS: Record<string, keyof LlmSettings> = {
   anthropic: "anthropic_api_key",
+  anthropic_custom: "anthropic_api_key",
   openai: "openai_api_key",
   deepseek: "deepseek_api_key",
   qwen: "qwen_api_key",
@@ -228,21 +235,6 @@ const EMPTY_MCP_SERVER: McpServerConfig = {
   enabled: true,
 };
 
-const EMPTY_LLM_PROVIDER: LlmProviderConfig = {
-  id: "",
-  label: "",
-  provider: "anthropic",
-  model: "",
-  api_key: "",
-  base_url: "",
-  max_tokens: 0,
-  context_window: 0,
-  temperature: null,
-  top_p: null,
-  thinking: null,
-  stream: null,
-};
-
 function parseEnv(text: string): Record<string, string> {
   const env: Record<string, string> = Object.create(null);
   for (const line of text.split("\n")) {
@@ -317,11 +309,11 @@ export default function SettingsPanel({ onClose, projectDir = null }: SettingsPa
   const [pendingSecretDeletes, setPendingSecretDeletes] = useState<string[]>([]);
   const [form, setForm] = useState<LlmSettings>(DEFAULT_FORM);
   const [showKey, setShowKey] = useState(false);
-  const [llmEditIdx, setLlmEditIdx] = useState<number | null>(null);
-  const [llmEditForm, setLlmEditForm] = useState<LlmProviderConfig>(EMPTY_LLM_PROVIDER);
-  const [llmEditDeleteKey, setLlmEditDeleteKey] = useState(false);
-  const [llmShowKey, setLlmShowKey] = useState(false);
-  const effectiveEditWindow = (llmEditForm.context_window ?? 0) > 0 ? (llmEditForm.context_window ?? 0) : form.context_window;
+  const [mainModelsLoading, setMainModelsLoading] = useState(false);
+  const [mainModelsError, setMainModelsError] = useState<string | null>(null);
+  const [mainDiscoveredModels, setMainDiscoveredModels] = useState<DiscoveredModel[]>([]);
+  const [mainModelsOpen, setMainModelsOpen] = useState(false);
+  const [mainModelsFilter, setMainModelsFilter] = useState("");
   // Global flash model used by delegated sub-agents.
   const [flashProviderId, setFlashProviderId] = useState<string | null>(null);
 
@@ -476,6 +468,7 @@ export default function SettingsPanel({ onClose, projectDir = null }: SettingsPa
       kimi: t("settings.providerKimi"),
       opencode: t("settings.providerOpencode"),
       custom: t("settings.providerCustom"),
+      anthropic_custom: t("settings.providerAnthropicCustom"),
     };
     return map[p] || p;
   };
@@ -633,12 +626,89 @@ export default function SettingsPanel({ onClose, projectDir = null }: SettingsPa
 
                 <div className="agentz-settings-field">
                   <label htmlFor="agentz-settings-model">{t("settings.model")}</label>
-                  <input
-                    id="agentz-settings-model"
-                    value={form.model}
-                    onChange={(e) => update("model", e.target.value)}
-                    placeholder={MODEL_PLACEHOLDERS[provider] ?? "model-id"}
-                  />
+                  <div className="agentz-settings-key-row">
+                    <input
+                      id="agentz-settings-model"
+                      value={form.model}
+                      onChange={(e) => update("model", e.target.value)}
+                      placeholder={MODEL_PLACEHOLDERS[provider] ?? "model-id"}
+                    />
+                    <button
+                      type="button"
+                      className="agentz-settings-key-toggle"
+                      disabled={mainModelsLoading}
+                      onClick={async () => {
+                        setMainModelsLoading(true);
+                        setMainModelsError(null);
+                        setMainModelsOpen(true);
+                        try {
+                          const models = await fetchProviderModels({
+                            provider,
+                            base_url: form.custom_base_url,
+                            api_key: apiKeyValue,
+                            secret_references: [apiKeyReference],
+                          });
+                          setMainDiscoveredModels(models);
+                        } catch (err) {
+                          setMainModelsError(String(err));
+                        } finally {
+                          setMainModelsLoading(false);
+                        }
+                      }}
+                    >
+                      {mainModelsLoading
+                        ? t("settings.llmProviderFetchingModels")
+                        : t("settings.llmProviderFetchModels")}
+                    </button>
+                  </div>
+                  {mainModelsOpen && (
+                    <div className="agentz-provider-discovery">
+                      <div className="agentz-provider-discovery-bar">
+                        <input
+                          value={mainModelsFilter}
+                          onChange={(e) => setMainModelsFilter(e.target.value)}
+                          placeholder={t("settings.llmProviderSearchModels")}
+                        />
+                        <button type="button" onClick={() => setMainModelsOpen(false)}>
+                          {t("settings.llmProviderClosePicker")}
+                        </button>
+                      </div>
+                      {mainModelsError && (
+                        <div className="agentz-provider-discovery-error">{mainModelsError}</div>
+                      )}
+                      {mainDiscoveredModels.length > 0 && (
+                        <div className="agentz-provider-discovery-list">
+                          {mainDiscoveredModels
+                            .filter((m) => {
+                              const q = mainModelsFilter.trim().toLowerCase();
+                              return (
+                                !q ||
+                                m.id.toLowerCase().includes(q) ||
+                                (m.display_name ?? "").toLowerCase().includes(q)
+                              );
+                            })
+                            .map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                className={`agentz-provider-discovery-pick ${form.model === m.id ? "selected" : ""}`}
+                                onClick={() => {
+                                  update("model", m.id);
+                                  setMainModelsOpen(false);
+                                }}
+                              >
+                                <span className="agentz-provider-discovery-id">{m.id}</span>
+                                {m.display_name && (
+                                  <span className="agentz-provider-discovery-name">
+                                    {m.display_name}
+                                  </span>
+                                )}
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {BASE_URL_PROVIDERS.includes(provider) && (
@@ -738,228 +808,43 @@ export default function SettingsPanel({ onClose, projectDir = null }: SettingsPa
                 />
               </section>
 
-              <section className="agentz-settings-section">
-                <h3>{t("settings.llmProviders")}</h3>
-                <p className="agentz-settings-hint">{t("settings.llmProvidersHint")}</p>
-
-                {form.llm_providers.length > 0 && (
-                  <div className="agentz-llm-provider-list">
-                    {form.llm_providers.map((p, idx) => (
-                      <div key={p.id} className="agentz-llm-provider-row">
-                        <div className="agentz-llm-provider-info">
-                          <strong>{p.label || p.id}</strong>
-                          <span className="agentz-llm-provider-meta">
-                            {p.provider} · {p.model || "—"}
-                          </span>
-                          <label
-                            className="agentz-llm-provider-flash"
-                            title={t("settings.flashModelHint")}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={flashProviderId === p.id}
-                              onChange={(e) =>
-                                setFlashProviderId(e.target.checked ? p.id : null)
-                              }
-                            />
-                            {t("settings.flashModel")}
-                          </label>
-                        </div>
-                        <div className="agentz-llm-provider-actions">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setLlmEditIdx(idx);
-                              setLlmEditForm({ ...p, api_key: "" });
-                              setLlmEditDeleteKey(false);
-                              setLlmShowKey(false);
-                            }}
-                          >
-                            {t("common.edit")}
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            onClick={() =>
-                              update(
-                                "llm_providers",
-                                form.llm_providers.filter((_, i) => i !== idx),
-                              )
-                            }
-                          >
-                            {t("chat.delete")}
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+              <LlmProvidersSection
+                form={form}
+                secretPresence={secretPresence}
+                pendingSecretDeletes={pendingSecretDeletes}
+                flashProviderId={flashProviderId}
+                providerLabel={providerLabel}
+                onChangeProviders={(next) => update("llm_providers", next)}
+                onSetDefaultModel={(nextProvider, nextModel, nextBaseUrlValue, typedKey) => {
+                  setForm((prev) => {
+                    const patch: Partial<LlmSettings> = {
+                      provider: nextProvider,
+                      model: nextModel,
+                      custom_base_url: nextBaseUrlValue,
+                    };
+                    if (typedKey && typedKey.trim()) {
+                      const keyField = LLM_KEY_FIELDS[nextProvider] ?? "openai_api_key";
+                      (patch as Record<string, unknown>)[keyField] = typedKey;
+                    }
+                    return { ...prev, ...patch };
+                  });
+                }}
+                onSetFlashProvider={(id) => setFlashProviderId(id)}
+                onQueueSecretDeletes={(refs) =>
+                  setPendingSecretDeletes((prev) => Array.from(new Set([...prev, ...refs])))
+                }
+                onClearSecretDeletes={(refs) =>
+                  setPendingSecretDeletes((prev) => prev.filter((r) => !refs.includes(r)))
+                }
+                renderModelSampling={(model, onPatch) => (
+                  <SamplingFields
+                    idPrefix={`agentz-llm-${model.id}`}
+                    value={model}
+                    showStream
+                    onChange={onPatch}
+                  />
                 )}
-
-                {llmEditIdx !== null ? (
-                  <div className="agentz-llm-provider-form">
-                    <h4>{llmEditIdx === -1 ? t("settings.llmProviderAdd") : t("settings.llmProviderEdit")}</h4>
-                    <div className="agentz-llm-provider-grid">
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.llmProviderId")}</label>
-                        <input
-                          value={llmEditForm.id}
-                          disabled={llmEditIdx !== -1}
-                          onChange={(e) => setLlmEditForm((f) => ({ ...f, id: e.target.value }))}
-                          placeholder="my-claude"
-                        />
-                      </div>
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.llmProviderLabel")}</label>
-                        <input
-                          value={llmEditForm.label}
-                          onChange={(e) => setLlmEditForm((f) => ({ ...f, label: e.target.value }))}
-                          placeholder="Claude Sonnet"
-                        />
-                      </div>
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.provider")}</label>
-                        <DropdownSelect
-                          variant="field"
-                          value={llmEditForm.provider}
-                          options={PROVIDER_KEYS.map((p) => ({ id: p, label: providerLabel(p) }))}
-                          onChange={(v) =>
-                            setLlmEditForm((f) => ({
-                              ...f,
-                              provider: v,
-                              base_url: nextBaseUrl(f.base_url, f.provider, v),
-                            }))
-                          }
-                        />
-                      </div>
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.model")}</label>
-                        <input
-                          value={llmEditForm.model}
-                          onChange={(e) => setLlmEditForm((f) => ({ ...f, model: e.target.value }))}
-                          placeholder={MODEL_PLACEHOLDERS[llmEditForm.provider] ?? "model-id"}
-                        />
-                      </div>
-                      <div className="agentz-settings-field agentz-llm-span-2">
-                        <label>{t("settings.apiKey")}</label>
-                        <div className="agentz-settings-key-row">
-                          <input
-                            type={llmShowKey ? "text" : "password"}
-                            value={llmEditForm.api_key}
-                            onChange={(e) => setLlmEditForm((f) => ({ ...f, api_key: e.target.value }))}
-                            placeholder={llmEditIdx !== -1 && secretPresence[`provider:${llmEditForm.id}`] && !llmEditDeleteKey ? t("settings.apiKeyKeep") : t("settings.apiKeyNew")}
-                          />
-                          <button type="button" className="agentz-settings-key-toggle" onClick={() => setLlmShowKey((v) => !v)}>
-                            {llmShowKey ? t("common.hide") : t("common.show")}
-                          </button>
-                          {llmEditIdx !== -1 && secretPresence[`provider:${llmEditForm.id}`] && !llmEditDeleteKey && (
-                            <button type="button" className="agentz-settings-key-toggle" onClick={() => {
-                              setLlmEditForm((previous) => ({ ...previous, api_key: "" }));
-                              setLlmEditDeleteKey(true);
-                            }}>{t("settings.deleteApiKey")}</button>
-                          )}
-                        </div>
-                      </div>
-                      {BASE_URL_PROVIDERS.includes(llmEditForm.provider) && (
-                        <div className="agentz-settings-field agentz-llm-span-2">
-                          <label>{t("settings.baseUrl")}</label>
-                          <input
-                            value={llmEditForm.base_url}
-                            placeholder={PROVIDER_BASE_URLS[llmEditForm.provider] ?? ""}
-                            onChange={(e) => setLlmEditForm((f) => ({ ...f, base_url: e.target.value }))}
-                          />
-                        </div>
-                      )}
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.llmProviderMaxTokens")}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={llmEditForm.max_tokens}
-                          onChange={(e) =>
-                            setLlmEditForm((f) => ({ ...f, max_tokens: Number(e.target.value) || 0 }))
-                          }
-                        />
-                        <p className="agentz-settings-hint">{t("settings.llmProviderMaxTokensHint")}</p>
-                        {effectiveEditWindow > 0 && llmEditForm.max_tokens > effectiveEditWindow / 4 && (
-                          <p className="agentz-settings-hint agentz-settings-hint--warn">
-                            {t("settings.llmProviderMaxTokensTooLarge", {
-                              cap: String(Math.floor(effectiveEditWindow / 4)),
-                            })}
-                          </p>
-                        )}
-                      </div>
-                      <div className="agentz-settings-field">
-                        <label>{t("settings.llmProviderContextWindow")}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          step={1024}
-                          value={llmEditForm.context_window ?? 0}
-                          onChange={(e) =>
-                            setLlmEditForm((f) => ({ ...f, context_window: Number(e.target.value) || 0 }))
-                          }
-                        />
-                        <p className="agentz-settings-hint">
-                          {t("settings.llmProviderContextWindowHint", {
-                            window: form.context_window > 0 ? String(form.context_window) : t("settings.contextWindowAuto"),
-                          })}
-                        </p>
-                      </div>
-                      <SamplingFields
-                        idPrefix="agentz-llm-edit"
-                        value={llmEditForm}
-                        showStream
-                        onChange={(patch) => setLlmEditForm((f) => ({ ...f, ...patch }))}
-                      />
-                    </div>
-                    <div className="agentz-llm-provider-form-actions">
-                      <button
-                        type="button"
-                        className="agentz-settings-save"
-                        onClick={() => {
-                          const id = llmEditForm.id.trim();
-                          const model = llmEditForm.model.trim();
-                          if (!id || !model) return;
-                          if (llmEditDeleteKey && llmEditIdx !== -1 && form.llm_providers[llmEditIdx]?.id === id) {
-                            setPendingSecretDeletes((previous) => [...previous, `provider:${id}`]);
-                          }
-                          if (llmEditIdx === -1) {
-                            if (form.llm_providers.some((p) => p.id === id)) return;
-                            update("llm_providers", [...form.llm_providers, { ...llmEditForm, id, model }]);
-                          } else {
-                            update(
-                              "llm_providers",
-                              form.llm_providers.map((p, i) =>
-                                i === llmEditIdx ? { ...llmEditForm, id, model } : p,
-                              ),
-                            );
-                          }
-                          setLlmEditIdx(null);
-                          setLlmEditDeleteKey(false);
-                        }}
-                      >
-                        {t("common.save")}
-                      </button>
-                      <button type="button" className="agentz-settings-cancel" onClick={() => { setLlmEditIdx(null); setLlmEditDeleteKey(false); }}>
-                        {t("common.cancel")}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="agentz-llm-add"
-                    onClick={() => {
-                      setLlmEditIdx(-1);
-                      setLlmEditDeleteKey(false);
-                      setLlmEditForm(EMPTY_LLM_PROVIDER);
-                      setLlmShowKey(false);
-                    }}
-                  >
-                    + {t("settings.llmProviderAdd")}
-                  </button>
-                )}
-              </section>
+              />
 
               <ModelPricesSection
                 models={pricedModels(form, form.llm_providers)}

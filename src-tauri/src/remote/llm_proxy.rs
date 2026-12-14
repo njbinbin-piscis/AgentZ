@@ -41,7 +41,10 @@ pub(crate) async fn forward(app: &AppHandle, path: &str, raw_body: &str) -> (u16
         .post(&url)
         .header("content-type", "application/json")
         .body(body.to_string());
-    request = if route.provider == "anthropic" || url.contains("anthropic.com") {
+    request = if route.provider == "anthropic"
+        || route.provider == "anthropic_custom"
+        || url.contains("anthropic.com")
+    {
         request
             .header("x-api-key", &route.api_key)
             .header("anthropic-version", "2023-06-01")
@@ -72,7 +75,9 @@ pub(crate) fn provider_url(base: &str, path: &str) -> Result<String, String> {
     if base.is_empty() {
         return Err("model endpoint is empty".into());
     }
-    if base.ends_with("/v1") {
+    if base.ends_with(suffix) {
+        Ok(base.to_string())
+    } else if base.ends_with("/v1") {
         Ok(format!("{base}{suffix}"))
     } else {
         Ok(format!("{base}/v1{suffix}"))
@@ -99,6 +104,10 @@ mod tests {
         assert_eq!(
             provider_url("https://api.anthropic.com", "/v1/messages").unwrap(),
             "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            provider_url("https://relay.example.com/v1/messages", "/v1/messages").unwrap(),
+            "https://relay.example.com/v1/messages"
         );
     }
 }
