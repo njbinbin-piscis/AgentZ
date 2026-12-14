@@ -5,6 +5,14 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] - 2026-12-14
+
+### Fixed
+
+- **Hardened Anthropic & OpenAI SSE streaming parsers.** Rewrote `ClaudeClient` and `OpenAiClient` SSE parsing to buffer raw bytes split on `b'\n'` (UTF-8 chunk-split safe, supporting both `\r\n\r\n` and `\n\n`, `data:` with or without trailing space, and EOF line flush), detect inline SSE `"error"` payloads, fail on undrained tool-call buffers or premature empty EOF (classified as `UpstreamTransient` for automatic retry), and filter empty messages / merge consecutive same-role messages in Anthropic requests.
+- **Automatic empty-reply recovery without polluting history.** `AgentLoop` now automatically retries up to 2 times when a model terminates a turn with empty text and no tool calls (clean retry first, then continuation nudge), emits localized `empty_reply_retry` / `empty_reply_exhausted` notices, and never persists empty `assistant: ""` messages into session history.
+- **Auto `max_tokens` default & silent-stop UI visibility across WorkZ and BotZ.** Fixed `Auto` (`0`) `max_tokens` being clamped down to `1024` in both `resolve_llm_runtime` and headless BotZ Koi turns (`run_piscis_turn_cancellable`, now defaulting to `8192`), forwarded `ClientOptions` (`temperature`/`top_p`/`thinking`) to headless BotZ turns, stopped persisting empty tool-only rows into headless session history, fixed post-`tool_result` `empty_reply` detection and WorkZ `liveRef` toast race, and wired `agent_final` (`empty_reply` / `error`) and `agent_event` (`notice` / `error`) notifications into BotZ `RoomView` and `BotHomePage`.
+
 ## [1.1.3] - 2026-12-14
 
 ### Fixed
