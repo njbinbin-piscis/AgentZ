@@ -500,7 +500,7 @@ mod runner {
             .map(|g| (g.bytes.clone(), g.total))
             .unwrap_or_default();
 
-        Ok(UnixCommandOutput {
+        Ok(UnixManagedResult::Completed(UnixCommandOutput {
             exit_code,
             stdout,
             stderr,
@@ -508,7 +508,7 @@ mod runner {
             cancelled,
             stdout_total_bytes,
             stderr_total_bytes,
-        })
+        }))
     }
 }
 

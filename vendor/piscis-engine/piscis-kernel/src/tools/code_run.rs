@@ -4,6 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
