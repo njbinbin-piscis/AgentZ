@@ -5,6 +5,14 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-14
+
+### Fixed
+
+- **Platform-specific Open VSX extension downloads (`rust-analyzer`, etc.).** Added the `vsix_target_platform` backend command (`linux-x64`, `linux-arm64`, `linux-armhf`, `alpine-x64`, `alpine-arm64`, `darwin-x64`, `darwin-arm64`, `win32-x64`, `win32-arm64`) and updated `openVsxMeta`, `openVsxDownloadUrl`, `openVsxVersions`, and `openVsxPickCompatible` to prefer `downloads[targetPlatform]` (with platform-endpoint fallback) instead of downloading server-less `universal` `.vsix` bundles.
+- **Unix `.vsix` executable permission preservation & clean reinstall.** `install_from_archive` now restores zip `unix_mode` permission bits on Linux/macOS (and marks extracted ELF, Mach-O, and `#!` binaries executable when mode metadata is missing) and removes prior installed versions of the same `publisher.name` extension before unpacking.
+- **Workspace lint & clippy cleanliness.** Ignored nested `**/dist/**` plugin bundles in `eslint.config.js` and resolved `clippy::unnecessary_sort_by` and `clippy::derivable_impls` warnings across the workspace.
+
 ## [1.1.2] - 2026-12-14
 
 ### Added
