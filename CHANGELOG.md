@@ -5,6 +5,12 @@ All notable changes to AgentZ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+
+- **Linux and macOS release compilation.** Wrapped the completed result in `UnixManagedResult::Completed(...)` inside `proc_unix_sandbox.rs` and gated `use std::path::PathBuf;` under `#[cfg(windows)]` in `code_run.rs` so Linux (x86_64/aarch64) and macOS (aarch64/Universal) release bundles build cleanly under `-D warnings`.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added
